@@ -15,14 +15,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object WidgetActions {
+    val format = ActionParameters.Key<Int>("completionFormat")
     val taskId = ActionParameters.Key<String>("taskId")
     val date = ActionParameters.Key<String>("date")
     val expected = ActionParameters.Key<Boolean>("expected")
     val revision = ActionParameters.Key<Long>("revision")
     val target = ActionParameters.Key<Boolean>("target")
-    fun parameters(task: TaskOccurrence) = actionParametersOf(taskId to task.taskId, date to task.date.toString(),
+    fun parameters(task: TaskOccurrence) = actionParametersOf(format to 2, taskId to task.taskId, date to task.date.toString(),
         expected to task.completed, revision to task.stateRevision, target to !task.completed)
     fun command(params: ActionParameters): WidgetCommand? = try {
+        require(params[format] == 2) // Upgrade-era callbacks lack this protocol marker: refresh only.
         WidgetCommand(requireNotNull(params[taskId]), LocalDate.parse(requireNotNull(params[date])),
             requireNotNull(params[expected]), requireNotNull(params[revision]), requireNotNull(params[target])).also { require(validWidgetCommand(it)) }
     } catch (_: Exception) { null }
