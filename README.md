@@ -1,30 +1,28 @@
 # DailyFlow
 
-纯本地 Android 每日清单，Kotlin + Compose/Material 3 + Room + MVVM/Repository + Flow/Coroutines，Glance 桌面小组件可直接完成/撤销并保存到同一数据库。
+纯本地 Android 每日清单，Kotlin + Jetpack Compose / Material 3 + Room + MVVM / Repository + Flow / Coroutines。Glance 桌面小组件可以直接完成和撤销今日任务，写入与 App 相同的数据库。
 
-Phase 2D 开发侧完成：0.3.0-repeat-history（versionCode 4）Debug APK 已构建，156/156 主机测试通过（原有 115 + 新增 41），Lint 0 错误/18 警告。包名和签名保持不变，无 INTERNET 权限。未完成模拟器、真机或澎湃OS验证，不是正式稳定版。
+当前版本 0.4.0-ui-polish（versionCode 5），Phase 2E UI 与交互优化。统一明暗主题、每日任务分组和进度、固定底部保存、输入错误定位、历史详情返回、紧凑日历及小组件大字体布局。任务、重复规则版本、单日例外、历史和系统保存状态草稿继续保留；schema v4、包名与 Debug 签名不变。
 
-新增重复管理、单日例外恢复、按月历史和系统保存状态草稿恢复。重复规则从指定日期起生效，保留之前日程、已有完成和例外；每天/每周可设置间隔、周几、结束日期。清除单日修改保留完成状态；单次删除恢复为未完成。历史不是不可变内容审计日志，明确的整系列内容编辑/删除仍影响历史。
+实际测试与构建结果见 [Phase 2E 报告](docs/phase2e-report.md)。原有 156 项测试源码保持原样；新增测试不替代设备兼容性验收。模拟器启动尝试未成功，未连接用户手机，不能宣称澎湃OS或真实启动器验证通过。主机原生绘制图若存在均单独标明来源。
 
-任务和规则草稿在系统提供保存状态时恢复，不在恢复时提交数据库；不保证强制停止、移除任务、重启后的永久草稿恢复。桌面后台刷新和实际布局仍受系统/OEM影响，未设备实测。
+## 构建与交付
 
-## 编译与文件
-
-用 Android Studio 打开英文路径下的工程，配置 JDK 17/21、SDK 35，首次构建需下载依赖：
+Android Studio 打开英文路径工程，使用 SDK 35、JDK 17/21，首次构建需要下载依赖：
 
 ~~~powershell
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ~~~
 
-交付直接保存在本机 DailyFlow/deliverables，含新版 APK、源码、报告及 SHA-256。0.2.1-widget APK 保留原字节；不要卸载来升级，也不要假定旧 APK 可以读取已升级的 schema v4。
+所有交付直接保存至本机 DailyFlow/deliverables，包含 APK、完整源码 ZIP、阶段报告、测试/Lint、截图与 SHA-256。0.2.1、0.3.0 旧版文件不覆盖。覆盖升级不要先卸载，旧版 APK 不保证可读取新 schema。源码包排除用户数据库、私钥、缓存、本机配置与原始逆向材料。
 
-- [本轮阶段报告](docs/phase2d-report.md)
+- [UI 优化清单](docs/ui-optimization-checklist.md)
 - [自动测试](docs/test-report.md)
-- [编译与可选安装](docs/build-and-install.md)
-- [规则与恢复决策](docs/decisions.md)
+- [编译与安装](docs/build-and-install.md)
+- [设计决策](docs/decisions.md)
 - [架构](docs/architecture.md)
 - [功能规范](docs/feature-specification.md)
 - [桌面组件](docs/widget-implementation.md)
 - [项目计划](docs/project-plan.md)
 
-Phase 1 保持静态研究完成、真机验证由用户主动豁免，A—J 记跳过、不记通过。不连接手机、不使用 ADB、不再逆向。原始研究、用户数据库、私钥、缓存和个人配置不进入源码 ZIP。本轮不进入 2E。
+Phase 1 保持静态研究范围完成、真机验证由用户主动豁免，A—J 跳过不记通过。没有修改原应用、没有新增原应用 E1。本轮完成后停止，不自动进入下一阶段。

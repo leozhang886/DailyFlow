@@ -53,18 +53,19 @@ class DailyTaskWidget : GlanceAppWidget(errorUiLayout = R.layout.widget_error) {
 @Composable
 internal fun DailyWidgetContent(state: WidgetSnapshot) {
     val context = LocalContext.current
-    val limit = if (LocalSize.current.height >= 360.dp) 5 else 3
+    val layout = widgetLayoutPolicy(LocalSize.current.width.value,LocalSize.current.height.value,context.resources.configuration.fontScale)
+    val limit = layout.visibleRows
     Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface).padding(12.dp)) {
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(GlanceModifier.defaultWeight().clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))) {
-                Text("DailyFlow · 今日", style = TextStyle(color = accent, fontSize = 12.sp))
-                Text(state.date.toString(), style = TextStyle(color = ink, fontSize = 18.sp, fontWeight = FontWeight.Bold))
+                if(layout.showBrand)Text("DailyFlow", style = TextStyle(color = accent, fontSize = 12.sp))
+                Text(state.date.toString(), maxLines = 2, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
             }
             Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()), contentAlignment = Alignment.Center) {
-                Text("刷新", style = TextStyle(color = accent, fontSize = 14.sp))
+                Image(provider=ImageProvider(R.drawable.ic_widget_refresh),contentDescription="刷新今日任务",modifier=GlanceModifier.size(24.dp),colorFilter=ColorFilter.tint(accent))
             }
         }
-        Text(when { state.loading -> "加载中…"; state.error -> "计数暂不可用"; else -> "已完成 "+state.completedCount+" / "+state.tasks.size }, style = TextStyle(color = muted, fontSize = 13.sp))
+        Text(when { state.loading -> "加载中…"; state.error -> "计数暂不可用"; else -> if(!layout.showBrand)"完成 "+state.completedCount+" / "+state.tasks.size else "已完成 "+state.completedCount+" / "+state.tasks.size }, style = TextStyle(color = muted, fontSize = 13.sp))
         Spacer(GlanceModifier.height(4.dp))
         when {
             state.loading -> Text("正在加载今日任务…", style = TextStyle(color = muted))
@@ -72,11 +73,11 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             state.tasks.isEmpty() -> Text("今天暂无任务，点此打开 App 添加", modifier = GlanceModifier.fillMaxWidth().padding(vertical = 20.dp)
                 .clickable(actionStartActivity(WidgetNavigation.homeIntent(context))), style = TextStyle(color = muted))
             else -> state.tasks.take(limit).forEach { task ->
-                Row(GlanceModifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(GlanceModifier.fillMaxWidth().height(layout.rowHeight.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<CompleteWidgetAction>(WidgetActions.parameters(task)))
                         .semantics { contentDescription = (if (task.completed) "撤销完成：" else "完成：")+task.title },
                         contentAlignment = Alignment.Center) {
-                        Text(if (task.completed) "✓" else "○", style = TextStyle(color = accent, fontSize = 26.sp, fontWeight = FontWeight.Bold))
+                        Image(provider=ImageProvider(if(task.completed)R.drawable.ic_widget_done else R.drawable.ic_widget_empty),contentDescription=null,modifier=GlanceModifier.size(26.dp),colorFilter=ColorFilter.tint(accent))
                     }
                     Text((if (task.completed) "已完成 · " else "")+task.title, maxLines = 2,
                         modifier = GlanceModifier.defaultWeight().fillMaxHeight().clickable(actionStartActivity(WidgetNavigation.detailIntent(context, task.taskId, task.date))).padding(vertical = 5.dp),
@@ -84,8 +85,9 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
                 }
             }
         }
-        if (state.tasks.size > limit) Text("还有 "+(state.tasks.size-limit)+" 项 · 打开全部", modifier = GlanceModifier.fillMaxWidth()
-            .clickable(actionStartActivity(WidgetNavigation.homeIntent(context))), style = TextStyle(color = accent, fontSize = 12.sp))
+        if (state.tasks.size > limit) Box(GlanceModifier.fillMaxWidth().height(layout.footerHeight.dp).clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),contentAlignment=Alignment.CenterStart) {
+            Text(if(context.resources.configuration.fontScale>=2.5f)"打开全部" else if(!layout.showBrand)"打开全部 · "+state.tasks.size+" 项" else "还有 "+(state.tasks.size-limit)+" 项 · 打开全部", style=TextStyle(color=accent,fontSize=12.sp),maxLines=2)
+        }
     }
 }
 

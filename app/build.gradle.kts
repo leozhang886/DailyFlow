@@ -11,8 +11,8 @@ android {
         applicationId = "com.dailyflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0-repeat-history"
+        versionCode = 5
+        versionName = "0.4.0-ui-polish"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }
@@ -20,6 +20,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     testOptions { unitTests.isIncludeAndroidResources = true }
     sourceSets.getByName("test").resources.srcDir("$projectDir/schemas")
+    if (providers.gradleProperty("hostRenderProbe").isPresent) sourceSets.getByName("test").java.srcDir("src/hostRenderProbe/java")
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
 tasks.withType<Test>().configureEach {

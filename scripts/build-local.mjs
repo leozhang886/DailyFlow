@@ -61,7 +61,7 @@ child.on('close',async code=>{
     await fs.writeFile(path.join(evidence,'build-local-'+stamp+'.log'),Buffer.concat(chunks));
     await fs.writeFile(path.join(evidence,'build-local-'+stamp+'.json'),JSON.stringify({at:new Date().toISOString(),exitCode:code,buildProject:buildRoot,args:gradleArgs},null,2));
     if(buildRoot!==root) {
-        for(const rel of ['app/schemas','app/build/outputs/apk/debug','app/build/test-results/testDebugUnitTest','app/build/reports/tests/testDebugUnitTest']) {
+        for(const rel of ['app/schemas','app/build/outputs/apk/debug','app/build/test-results/testDebugUnitTest','app/build/reports/tests/testDebugUnitTest','app/build/reports/lint-results-debug.html','app/build/reports/lint-results-debug.xml','app/build/reports/lint-results-debug.txt','app/build/host-renders']) {
             const source=path.join(buildRoot,rel);
             if(await fs.stat(source).catch(()=>null)) await fs.cp(source,path.join(root,rel),{recursive:true});
         }

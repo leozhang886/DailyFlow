@@ -11,3 +11,9 @@ schema v4 只增加 recurrence_versions。日查询单次 JOIN 选择日期之�
 任务表单与规则表单的轻量版本化编码由 SavedStateHandle 保存，通过真实 Activity CreationExtras 创建，支持系统提供保存状态时的恢复。恢复不提交到任务数据库；损坏/超大状态安全舍弃。
 
 主机构建仍使用英文路径镜像及逐文件 SHA-256 核验。测试结果与真实设备、启动器和系统进程回收场景分开记账；不使用 ADB。
+
+## Phase 2E 展示层
+
+FlowTheme、FlowDesign 与共享 PageFrame/ActionDock/NoticeCard/StatusPill 提供一致视觉规范。DailyFlowApp 按页面使用 SaveableStateHolder 保留清单及计划列表状态；PlanningViewModel 保存历史月份和详情返回路径，不新增任务存储。TaskDetails 用当前日期 Flow 识别失效任务。WidgetLayoutPolicy 只计算行数及尺寸，DailyWidgetContent 仍使用原 WidgetActions/CompleteWidgetAction 和同一 Repository。
+
+数据库和 domain/data 层无变更，schema v4，无新迁移。业务回归仍由原有测试覆盖；新增主机 UI、导航和 Glance 布局测试与真实设备验证分开记录。可选 hostRenderProbe 测试源不进入 APK，需显式 Gradle 属性才能运行，不能算作模拟器证据。

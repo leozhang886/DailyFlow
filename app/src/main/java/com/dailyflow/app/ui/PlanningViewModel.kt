@@ -13,7 +13,7 @@ class PlanningViewModel(private val repository:TaskRepository,private val clock:
     private val mutable=MutableStateFlow(if(restored==null)PlanningState() else PlanningState(page=PlanningPage.RULE,form=restored,message="已恢复未保存的规则草稿"))
     val state=mutable.asStateFlow()
     private val reload=MutableStateFlow(0)
-    private val month=MutableStateFlow(YearMonth.now(clock));val historyMonth=month.asStateFlow()
+    private val month=MutableStateFlow(runCatching { YearMonth.parse(saved.get<String>("historyMonth")) }.getOrElse { YearMonth.now(clock) });val historyMonth=month.asStateFlow()
     val series=reload.flatMapLatest{repository.observeSeries().map{PlanningList(it,false)}.onStart{emit(PlanningList())}.catch{emit(PlanningList(loading=false,error=true))}}
         .stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),PlanningList())
     val exceptions=combine(mutable.map{it.exceptionSeries?.taskId}.distinctUntilChanged(),reload){id,_->id}.flatMapLatest{id->
@@ -24,9 +24,14 @@ class PlanningViewModel(private val repository:TaskRepository,private val clock:
         if(end<m.atDay(1))flowOf(PlanningList<TaskOccurrence>(loading=false)) else repository.observeHistory(m.atDay(1),end).map{PlanningList(it,false)}.onStart{emit(PlanningList())}.catch{emit(PlanningList(loading=false,error=true))}
     }.stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),PlanningList())
     init{viewModelScope.launch(start=CoroutineStart.UNDISPATCHED){state.collect{saved["ruleForm"]=DraftStateCodec.encodeRule(it.form)}}}
+    var returnsToHistory=false;private set
+    fun openHistoryDetails(){returnsToHistory=true;mutable.value=PlanningState()}
+    fun resumeHistory(){returnsToHistory=false;mutable.value=PlanningState(page=PlanningPage.HISTORY)}
+    fun clearMessage(){mutable.value=state.value.copy(message=null)}
     fun openManage(){mutable.value=PlanningState(page=PlanningPage.MANAGE)}
-    fun openHistory(){month.value=YearMonth.now(clock);mutable.value=PlanningState(page=PlanningPage.HISTORY)}
-    fun moveMonth(offset:Long){val next=month.value.plusMonths(offset);if(next<=YearMonth.now(clock)&&next.year in 1..9999)month.value=next}
+    fun openHistory(){selectHistoryMonth(YearMonth.now(clock));mutable.value=PlanningState(page=PlanningPage.HISTORY)}
+    fun selectHistoryMonth(value:YearMonth){if(value<=YearMonth.now(clock)&&value.year in 1..9999){month.value=value;saved["historyMonth"]=value.toString()}}
+    fun moveMonth(offset:Long){val next=month.value.plusMonths(offset);if(next<=YearMonth.now(clock)&&next.year in 1..9999){month.value=next;saved["historyMonth"]=next.toString()}}
     fun retry(){reload.value++}
     fun openRule(series:SeriesSummary){
         val date=maxOf(LocalDate.now(clock),series.startDate)
@@ -64,7 +69,7 @@ class PlanningViewModel(private val repository:TaskRepository,private val clock:
     fun keepDraft(){mutable.value=state.value.copy(discard=false)}
     fun discard(){openManage()}
     fun canNavigateAway():Boolean{if(state.value.busy||state.value.form?.dirty==true){mutable.value=state.value.copy(error="请先保存或取消当前规则草稿");return false};closeAll();return true}
-    fun closeAll(){mutable.value=PlanningState()}
+    fun closeAll(){returnsToHistory=false;mutable.value=PlanningState()}
     class Factory(private val repo:TaskRepository):ViewModelProvider.Factory{
         @Suppress("UNCHECKED_CAST") override fun <T:ViewModel> create(modelClass:Class<T>):T=PlanningViewModel(repo) as T
         @Suppress("UNCHECKED_CAST") override fun <T:ViewModel> create(modelClass:Class<T>,extras:CreationExtras):T=PlanningViewModel(repo,saved=runCatching{extras.createSavedStateHandle()}.getOrElse{SavedStateHandle()}) as T
