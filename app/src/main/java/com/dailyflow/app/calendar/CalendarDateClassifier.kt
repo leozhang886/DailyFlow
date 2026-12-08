@@ -2,7 +2,7 @@ package com.dailyflow.app.calendar
 
 import java.time.LocalDate
 
-/** A read-only view of one selected, verified package per year. */
+/** A read-only view of one package per year, gated by source and integrity. */
 class CalendarDateClassifier(calendars: Collection<VerifiedCalendar>) {
     private val years = calendars.associateBy { it.value.year }
     private val days = years.mapValues { (_, pack) -> pack.value.days.associateBy { it.date } }
@@ -13,7 +13,9 @@ class CalendarDateClassifier(calendars: Collection<VerifiedCalendar>) {
 
     fun classify(date: LocalDate): CalendarClassification {
         val pack = years[date.year] ?: return unknown(date)
-        val day = days.getValue(date.year)[date] ?: return unknown(date)
+        if (!pack.verification.canClassify) return unknown(date, pack.verification)
+        val day = days.getValue(date.year)[date]
+            ?: return unknown(date, pack.verification.copy(integrity = CalendarIntegrityStatus.FAILED))
         val ownPeriods = pack.value.periods
         val period = ownPeriods?.firstOrNull { date in it }
         val periodStatus = when {
@@ -29,16 +31,16 @@ class CalendarDateClassifier(calendars: Collection<VerifiedCalendar>) {
             statutoryHoliday = day.statutoryHoliday ?: (day.type == CalendarDayType.LEGAL_HOLIDAY),
             inHolidayPeriod = periodStatus,
             holidayPeriod = period.takeIf { periodStatus == true },
-            yearConfirmed = true,
             dataVersion = pack.value.dataVersion,
             sources = pack.value.sourceRefs,
+            verification = pack.verification,
         )
     }
 
     private fun conflictsAcrossYears(date: LocalDate, pack: VerifiedCalendar, own: CalendarHolidayPeriod?): Boolean {
         return years.any { (year, other) ->
             val periods = other.value.periods
-            if (year == date.year || periods == null) return@any false
+            if (year == date.year || periods == null || !other.verification.canClassify) return@any false
             val overlapsOtherYear = own != null && year in own.startDate.year..own.endDate.year
             val othersClaimDate = periods.filter { date in it }
             when {
@@ -57,6 +59,7 @@ class CalendarDateClassifier(calendars: Collection<VerifiedCalendar>) {
     }
 
     companion object {
-        internal fun unknown(date: LocalDate) = CalendarClassification(date, CalendarDayType.UNKNOWN)
+        internal fun unknown(date: LocalDate, verification: CalendarVerification = CalendarVerification()) =
+            CalendarClassification(date, CalendarDayType.UNKNOWN, verification = verification)
     }
 }

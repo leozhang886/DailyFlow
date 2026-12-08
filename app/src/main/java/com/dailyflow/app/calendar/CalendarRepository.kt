@@ -26,25 +26,35 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
     private val mutex=Mutex();private var prepared:CalendarPreview?=null
     val years get()=database.calendarDao().observeYears()
     suspend fun classify(date:LocalDate):CalendarClassification=withContext(Dispatchers.IO) {
-        val pack = database.withTransaction { verifiedLegacyYear(date.year) }
-        CalendarDateClassifier(listOfNotNull(pack)).classify(date)
+        database.withTransaction { classifyLegacyYear(date) }
     }
 
-    private suspend fun verifiedLegacyYear(year: Int): VerifiedCalendar? {
+    private suspend fun classifyLegacyYear(date: LocalDate): CalendarClassification {
         val dao = database.calendarDao()
-        val active = dao.year(year) ?: return null
-        val dataset = dao.dataset(active.activeDatasetId) ?: return null
+        val active = dao.year(date.year) ?: return CalendarDateClassifier.unknown(date)
+        val activeSelection = CalendarVerification(activation = CalendarActivationStatus.ACTIVE)
+        val dataset = dao.dataset(active.activeDatasetId)
+        if (dataset == null || dataset.year != date.year || dataset.region != active.region) {
+            return CalendarDateClassifier.unknown(date, activeSelection.copy(integrity = CalendarIntegrityStatus.FAILED))
+        }
         val synthetic = dataset.reviewStatus == "SYNTHETIC"
-        val trusted = dataset.reviewStatus in setOf("USER_CONFIRMED", "BUILTIN_REVIEWED") || (allowSynthetic && synthetic)
-        if (!trusted || dataset.year != year || dataset.region != active.region) return null
+        val source = when (dataset.reviewStatus) {
+            "USER_CONFIRMED" -> CalendarSourceConfirmation.USER_CONFIRMED
+            "BUILTIN_REVIEWED" -> CalendarSourceConfirmation.BUILTIN_REVIEWED
+            "SYNTHETIC" -> if (allowSynthetic) CalendarSourceConfirmation.SYNTHETIC_TEST else CalendarSourceConfirmation.PENDING
+            else -> CalendarSourceConfirmation.PENDING
+        }
+        val verification = activeSelection.copy(source = source)
+        if (source == CalendarSourceConfirmation.PENDING) return CalendarDateClassifier.unknown(date, verification)
 
         val rows = dao.days(dataset.datasetId)
-        return try {
-            val value = AnnualCalendar(year, dataset.dataVersion, CalendarFormat.decodeSources(dataset.sourceRefsJson),
+        val pack = try {
+            val value = AnnualCalendar(date.year, dataset.dataVersion, CalendarFormat.decodeSources(dataset.sourceRefsJson),
                 rows.map { CalendarFileDay(it.date, CalendarDayType.valueOf(it.dayType), it.holidayName, it.evidenceRef) }, synthetic)
             CalendarFormat.verify(value, allowSynthetic)
             if (CalendarFormat.contentHash(value) == dataset.datasetId) {
-                VerifiedCalendar(value, dataset.datasetId, dataset.archiveSha256)
+                VerifiedCalendar(value, dataset.datasetId, dataset.archiveSha256,
+                    verification.copy(integrity = CalendarIntegrityStatus.VERIFIED))
             } else null
         } catch (_: CalendarFailure) {
             null
@@ -56,6 +66,11 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
             null
         } catch (_: IOException) {
             null
+        }
+        return if (pack == null) {
+            CalendarDateClassifier.unknown(date, verification.copy(integrity = CalendarIntegrityStatus.FAILED))
+        } else {
+            CalendarDateClassifier(listOf(pack)).classify(date)
         }
     }
     suspend fun dataset(id:String)=withContext(Dispatchers.IO){database.calendarDao().dataset(id)}

@@ -9,6 +9,26 @@ enum class CalendarDayType { NORMAL_WORKDAY, NORMAL_REST_DAY, LEGAL_HOLIDAY, ADJ
 
 enum class CalendarWorkStatus { WORK, REST, UNKNOWN }
 
+enum class CalendarSourceConfirmation { PENDING, BUILTIN_REVIEWED, USER_CONFIRMED, SYNTHETIC_TEST }
+
+enum class CalendarIntegrityStatus { NOT_CHECKED, VERIFIED, FAILED }
+
+enum class CalendarActivationStatus { INACTIVE, ACTIVE }
+
+data class CalendarVerification(
+    val source: CalendarSourceConfirmation = CalendarSourceConfirmation.PENDING,
+    val integrity: CalendarIntegrityStatus = CalendarIntegrityStatus.NOT_CHECKED,
+    val activation: CalendarActivationStatus = CalendarActivationStatus.INACTIVE,
+) {
+    // Built-in review authorizes offline classification independently of its database activation.
+    internal val canClassify: Boolean
+        get() = integrity == CalendarIntegrityStatus.VERIFIED && when (source) {
+            CalendarSourceConfirmation.PENDING -> false
+            CalendarSourceConfirmation.USER_CONFIRMED -> activation == CalendarActivationStatus.ACTIVE
+            CalendarSourceConfirmation.BUILTIN_REVIEWED, CalendarSourceConfirmation.SYNTHETIC_TEST -> true
+        }
+}
+
 internal val CalendarDayType.workStatus: CalendarWorkStatus get() = when (this) {
     CalendarDayType.NORMAL_WORKDAY, CalendarDayType.MAKEUP_WORKDAY -> CalendarWorkStatus.WORK
     CalendarDayType.NORMAL_REST_DAY, CalendarDayType.ADJUSTED_REST_DAY, CalendarDayType.LEGAL_HOLIDAY -> CalendarWorkStatus.REST
@@ -23,10 +43,11 @@ data class CalendarClassification(
     val statutoryHoliday: Boolean? = null,
     val inHolidayPeriod: Boolean? = null,
     val holidayPeriod: CalendarHolidayPeriod? = null,
-    val yearConfirmed: Boolean = false,
     val dataVersion: String? = null,
     val sources: List<CalendarSource> = emptyList(),
+    val verification: CalendarVerification = CalendarVerification(),
 ) {
+    val yearConfirmed get() = type != CalendarDayType.UNKNOWN && verification.canClassify
     val workStatus get() = type.workStatus
     val isWorkday: Boolean? get() = when (workStatus) {
         CalendarWorkStatus.WORK -> true

@@ -29,7 +29,7 @@ object CalendarPackageImports {
         expectedArchiveSha256: String? = null,
     ): CalendarPackagePreview {
         val candidate = input.use { CalendarFormat.decode(it, expectedArchiveSha256 = expectedArchiveSha256) }
-        return compare(candidate, active, archived, fromBuiltIn = false)
+        return compare(candidate, active, archived)
     }
 
     fun previewBuiltIn(
@@ -44,14 +44,15 @@ object CalendarPackageImports {
         }
         calendarRequire(candidate.value.year == year && candidate.value.dataVersion == entry.dataVersion &&
             candidate.value.formatVersion == 2, "内置年度日历身份不匹配")
-        return compare(candidate, active, archived, fromBuiltIn = true)
+        val reviewed = VerifiedCalendar(candidate.value, candidate.datasetId, candidate.archiveSha256,
+            candidate.verification.copy(source = CalendarSourceConfirmation.BUILTIN_REVIEWED))
+        return compare(reviewed, active, archived)
     }
 
     private fun compare(
         candidate: VerifiedCalendar,
         active: VerifiedCalendar?,
         archived: Collection<VerifiedCalendar>,
-        fromBuiltIn: Boolean,
     ): CalendarPackagePreview {
         val year = candidate.value.year
         calendarRequire(active == null || active.value.year == year, "当前数据与预览年度不一致")
@@ -61,7 +62,7 @@ object CalendarPackageImports {
 
         val action = when {
             active?.datasetId == candidate.datasetId -> CalendarImportAction.ALREADY_ACTIVE
-            !fromBuiltIn -> CalendarImportAction.CONFIRM_SOURCE
+            candidate.verification.source != CalendarSourceConfirmation.BUILTIN_REVIEWED -> CalendarImportAction.CONFIRM_SOURCE
             active != null -> CalendarImportAction.SELECT_VERSION
             else -> CalendarImportAction.INSTALL_BUILT_IN
         }

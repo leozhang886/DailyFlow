@@ -24,7 +24,15 @@ data class AnnualCalendar(val year:Int,val dataVersion:String,val sourceRefs:Lis
     val synthetic:Boolean=false, val formatVersion: Int = 1, val periods: List<CalendarHolidayPeriod>? = null) {
     val region:String get()="CN-MAINLAND"
 }
-class VerifiedCalendar internal constructor(value: AnnualCalendar, val datasetId: String, val archiveSha256: String) {
+class VerifiedCalendar internal constructor(
+    value: AnnualCalendar,
+    val datasetId: String,
+    val archiveSha256: String,
+    val verification: CalendarVerification = CalendarVerification(
+        source = if (value.synthetic) CalendarSourceConfirmation.SYNTHETIC_TEST else CalendarSourceConfirmation.PENDING,
+        integrity = CalendarIntegrityStatus.VERIFIED,
+    ),
+) {
     val value: AnnualCalendar = value.copy(
         sourceRefs = java.util.Collections.unmodifiableList(ArrayList(value.sourceRefs)),
         days = java.util.Collections.unmodifiableList(ArrayList(value.days)),
