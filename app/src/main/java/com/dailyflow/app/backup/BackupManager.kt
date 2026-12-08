@@ -72,7 +72,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
                     try { verify() } catch (_: Exception) { false }
                 }.keys
                 DatabaseFileLifecycle.withHealthyDatabase(context, name, db.openHelper.readableDatabase) {
-                    StageFileLifecycle.scan(context, name, allowRemoval = true, discard = redundantInputs, only = closedStages.keys)
+                    StageFileLifecycle.scan(context, name, allowRemoval = true, discard = redundantInputs, only = closedStages.keys, fault = fault)
                 }
             }
         } catch (_: Exception) { }
@@ -94,18 +94,21 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     private fun verifyFile(file: File, preview: ImportPreview): Boolean =
         file.isFile && file.length() == preview.bytes && BackupFormat.sha(file) == preview.sha256
 
-    private fun verifyDocument(uri: Uri, preview: ImportPreview): Boolean {
+    private fun verifyDocument(uri: Uri, preview: ImportPreview): Boolean =
+        verifyDocument(uri, preview.bytes, preview.sha256)
+
+    private fun verifyDocument(uri: Uri, expectedBytes: Long, expectedHash: String): Boolean {
         documents.read(uri).use { input ->
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(16 * 1024)
-            var remaining = preview.bytes
+            var remaining = expectedBytes
             while (remaining > 0) {
                 val length = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
                 if (length <= 0) return false
                 digest.update(buffer, 0, length)
                 remaining -= length
             }
-            return input.read() == -1 && digest.digest().joinToString("") { "%02x".format(it) } == preview.sha256
+            return input.read() == -1 && digest.digest().joinToString("") { "%02x".format(it) } == expectedHash
         }
     }
 
@@ -156,6 +159,19 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         prepared = null
         closeStage(previous)
     }
+    internal suspend fun storageReport(): StorageReport = withContext(Dispatchers.IO) {
+        StorageInventory.read(context, availableBytes())
+    }
+
+    internal suspend fun exportStorageReport(uri: Uri) = withContext(Dispatchers.IO) {
+        val report = StorageInventory.read(context, availableBytes())
+        requireBackup(!report.operationLocked, "正在处理其他数据操作，请稍后重新导出清单")
+        val bytes = report.diagnostics().toString(2).toByteArray(Charsets.UTF_8)
+        documents.write(uri).use { it.write(bytes) }
+        val hash = bytes.inputStream().use(BackupFormat::digest)
+        requireBackup(verifyDocument(uri, bytes.size.toLong(), hash), "诊断清单写入后未通过读回校验")
+    }
+
     suspend fun discardPreview() = operation { clearPrepared() }
     suspend fun liveCounts(): Map<String, Long> = operation { engine().exclusive { liveDatabase().withTransaction {
         val sql = liveDatabase().openHelper.readableDatabase; BackupSchema.checkDatabase(sql)

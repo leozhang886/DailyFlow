@@ -38,7 +38,35 @@ data class BackupScreenState(val busy:Boolean=false,val phase:String="",val reco
     val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false,val syncOutcome:com.dailyflow.app.reminders.ReminderSyncOutcome?=null,
     val restoreSyncPending:Boolean=false,val syncRecoveryRequired:Boolean=false)
 
+internal data class StorageScreenState(val report: StorageReport? = null, val loading: Boolean = false, val message: String? = null)
+
 class BackupViewModel(private val manager:BackupManager):ViewModel() {
+    private val storageMutable = MutableStateFlow(StorageScreenState())
+    internal val storage = storageMutable.asStateFlow()
+    private var storageJob: Job? = null
+
+    internal fun refreshStorage() = storageAction {
+        val report = manager.storageReport()
+        storageMutable.update { it.copy(report = report) }
+    }
+
+    internal fun exportStorage(uri: Uri) = storageAction {
+        manager.exportStorageReport(uri)
+        storageMutable.update { it.copy(message = "诊断清单已保存") }
+    }
+
+    private fun storageAction(action: suspend () -> Unit) {
+        if (storageJob?.isActive == true) return
+        storageJob = viewModelScope.launch {
+            storageMutable.update { it.copy(loading = true, message = null) }
+            try { action() }
+            catch (e: CancellationException) { throw e }
+            catch (e: BackupFailure) { storageMutable.update { it.copy(message = e.explanation) } }
+            catch (_: Exception) { storageMutable.update { it.copy(message = "存储统计或清单写入未完成") } }
+            finally { storageMutable.update { it.copy(loading = false) } }
+        }
+    }
+
     private val mutable=MutableStateFlow(BackupScreenState());val state:StateFlow<BackupScreenState> = mutable.asStateFlow()
     private var operation:Job?=null
     private var syncObserver:Job?=null
@@ -118,6 +146,7 @@ internal fun BackupSettingsHost(app:DailyFlowApplication?,content: @Composable (
 fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,rescueMode:Boolean=false){
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->uri?.let(model::export)}
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->uri?.let(model::preview)}
+    var storageOpen by rememberSaveable { mutableStateOf(false) }
     val previewToken = state.preview?.token
     var confirm by rememberSaveable(previewToken){mutableIntStateOf(0)};var rescue by rememberSaveable(previewToken){mutableStateOf(false)}
     PageFrame{Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -148,12 +177,65 @@ fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,re
         HorizontalDivider();SectionTitle("恢复前快照","仅保存在应用内部，最近3份；损坏库封存原件不参与自动清理")
         if(state.snapshots.isEmpty())Text("暂无恢复前快照")
         state.snapshots.forEachIndexed{i,file->OutlinedButton(onClick={model.previewInternal(file)},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth()){Text("查看快照 ${i+1} · ${file.length()} 字节")}}
+        OutlinedButton(onClick = { storageOpen = true }, modifier = Modifier.fillMaxWidth().testTag("storageOpen")) {
+            Text("存储占用与保护记录")
+        }
         SectionTitle("备份说明");Text("任务、规则、单日例外、历史、分类、提醒配置与投递状态一并备份；不包含系统句柄和可重建缓存。合并遇到主键或关联冲突会跳过相关记录，不覆盖现有任务。内部快照会随卸载被删除，请使用立即备份保存到应用外。救援未完成时不要卸载或清除应用数据。")
     }}
+    if (storageOpen) StorageDetails(model, state.busy) { storageOpen = false }
     if(confirm>0)AlertDialog(onDismissRequest={confirm=0},title={Text(if(confirm==1)"确认替换范围" else "最后确认")},text={Column{
         if(rescue)Text("将先封存损坏数据库及可能存在的WAL、SHM。修复只在副本进行；从已验证备份建立新库，验证不通过就停止。需要关闭并重新打开应用。")
         else{Text("将替换任务、备注、完成历史、分类、规则和提醒设置；运行游标重新生成，通知去重信息保守保留。当前任务 ${state.currentCounts?.get("tasks")?:"未知"}，完成状态 ${state.currentCounts?.get("task_day_states")?:"未知"}。")
             Text("恢复前会自动生成并验证当前数据快照，任何一步失败都不会直接清空后留下半恢复数据。")}
         if(confirm==2)Text("请确认所选备份时间和内容正确。此操作不会把备份自动上传。")
     }},confirmButton={Button(onClick={if(confirm==1)confirm=2 else{confirm=0;if(rescue)model.requestRescue(true,rescueMode) else model.restore(true)}},modifier=Modifier.testTag(if(confirm==1)"backupRestoreNext" else "backupRestoreConfirm")){Text(if(confirm==1)"继续核对" else if(rescue)"保存救援计划" else "确认完整恢复")}},dismissButton={TextButton(onClick={confirm=0}){Text("取消")}})
+}
+
+
+@Composable
+private fun StorageDetails(model: BackupViewModel, backupBusy: Boolean, close: () -> Unit) {
+    val state by model.storage.collectAsState()
+    val report = state.report
+    val diagnostics = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
+        it?.let(model::exportStorage)
+    }
+    LaunchedEffect(backupBusy) { if (!backupBusy) model.refreshStorage() }
+    AlertDialog(onDismissRequest = close, title = { Text("存储占用与保护记录") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (backupBusy || report?.operationLocked == true) {
+                Text("数据操作正在执行或文件锁不可用。统计待重新核对。", Modifier.testTag("storageBusy"))
+            }
+            if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (report != null && !report.operationLocked) {
+                val labels = listOf(
+                    StorageClass.NORMAL_SEALS to "正常封存（符合条件时自动整理）",
+                    StorageClass.PROTECTED to "受保护的恢复材料和备份",
+                    StorageClass.ISOLATED to "来源或状态待核对的隔离文件",
+                    StorageClass.ACTIVE to "连接占用或租约待核对",
+                    StorageClass.RECORDS to "校验和清理记录"
+                )
+                for ((category, label) in labels) {
+                    val groups = report.groups.filter { it.category == category }
+                    Text("$label · ${groups.size} 组 · ${groups.sumOf { it.bytes }} 字节",
+                        Modifier.testTag("storage-${category.name}"))
+                }
+                if (!report.complete) Text("部分路径无法核对，当前数量和占用为已读到的下限。")
+                val cleanup = report.lastCleanup
+                Text(if (cleanup == null) "暂无已核验的安全整理记录" else {
+                    val whenDone = java.time.Instant.ofEpochMilli(cleanup.completedAt)
+                        .atZone(java.time.ZoneId.systemDefault()).toLocalDateTime().withNano(0)
+                    "最近一次安全整理 · $whenDone · ${cleanup.bytes} 字节" + if (cleanup.resumed) "（重启后核验完成）" else ""
+                }, Modifier.testTag("storageLastCleanup"))
+            }
+            if (report?.lowSpace == true) Text("剩余空间偏低。请保留恢复证据，并释放设备上的其他空间。",
+                Modifier.testTag("storageLowSpace"), color = MaterialTheme.colorScheme.error)
+            Text("隔离文件可能包含独有数据，需人工核对。可以保存诊断清单；清单只含容量、类别和状态。先将正常备份保存到应用外，待核对期间保留应用数据。")
+            state.message?.let { Text(it) }
+            OutlinedButton(onClick = model::refreshStorage, enabled = !state.loading && !backupBusy,
+                modifier = Modifier.testTag("storageRefresh")) { Text("刷新统计") }
+            OutlinedButton(onClick = { diagnostics.launch("DailyFlow-storage-diagnostics.json") },
+                enabled = !state.loading && !backupBusy && report?.operationLocked == false,
+                modifier = Modifier.testTag("storageDiagnostic")) { Text("保存诊断清单") }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text("关闭") } })
 }

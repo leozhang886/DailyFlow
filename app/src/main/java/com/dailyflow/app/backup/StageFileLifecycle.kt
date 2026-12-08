@@ -75,7 +75,12 @@ internal class StageFileLifecycle private constructor(
         try {
             main.inputStream().use { BackupFormat.copyBounded(it, image, Long.MAX_VALUE) }
             requireBackup(BackupFormat.sha(image) == expectedHash)
-            SQLiteDatabase.openDatabase(image.path, null, SQLiteDatabase.OPEN_READONLY, DatabaseErrorHandler {}).use { db ->
+            SQLiteDatabase.openDatabase(image.path, null, SQLiteDatabase.OPEN_READWRITE, DatabaseErrorHandler {}).use { db ->
+                // Only this freshly copied image is opened. Normalize its journal so a successful proof
+                // does not leave a disposable WAL/SHM group in the cache.
+                db.rawQuery("PRAGMA journal_mode=DELETE", null).use {
+                    requireBackup(it.moveToFirst() && it.getString(0).equals("delete", ignoreCase = true))
+                }
                 db.rawQuery("PRAGMA integrity_check", null).use { requireBackup(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) }
                 db.rawQuery("PRAGMA foreign_key_check", null).use { requireBackup(!it.moveToFirst()) }
                 requireBackup(db.version == 5)
@@ -108,12 +113,12 @@ internal class StageFileLifecycle private constructor(
                 } finally { cursor?.close() }
             }
         } finally {
-            // This is a fresh proof image opened read-only. Any unexpected sidecars remain evidence.
+            // Only a standalone disposable image is unlinked. Unexpected sidecars remain protected.
             if (DatabaseFileLifecycle.group(image) == listOf(image)) image.delete()
         }
     }
 
-    private fun cleanup(main: File, group: List<File>, discardInput: Boolean): Boolean {
+    private fun cleanup(main: File, group: List<File>, discardInput: Boolean, fault: (String) -> Unit): Boolean {
         if (phase !in setOf(StagePhase.READY, StagePhase.COMMITTED, StagePhase.CLEANUP_PENDING) ||
             group != listOf(main) || !DatabaseFileLifecycle.regular(main) || DatabaseFileLifecycle.present(File(folder, "keep"))) return false
         val files = DatabaseFileLifecycle.inventory(group)
@@ -124,7 +129,8 @@ internal class StageFileLifecycle private constructor(
         val audit = JSONObject(metadata.toString()).put("files", files)
         DatabaseFileLifecycle.record(context, "cleanup", name, audit.put("state", "CLEANUP_PENDING"))
         requireBackup(main.delete())
-        DatabaseFileLifecycle.record(context, "cleanup", name, audit.put("state", "DELETED"))
+        fault("stage-after-unlink")
+        DatabaseFileLifecycle.record(context, "cleanup", name, audit.put("state", "DELETED").put("completedAt", System.currentTimeMillis()))
         // A restarted process retains the alternative input. An explicit in-process close owns it.
         if (discardInput) {
             BackupFormat.entryNames.forEach { File(input, it).delete() }
@@ -132,6 +138,23 @@ internal class StageFileLifecycle private constructor(
             record.delete()
             folder.delete()
         }
+        return true
+    }
+
+    private fun reconcileRemoved(receipt: File): Boolean {
+        val intent = try { DatabaseFileLifecycle.read(receipt) } catch (_: Exception) { return false }
+        if (intent.optString("state") != "CLEANUP_PENDING") return false
+        requireBackup(phase in setOf(StagePhase.READY, StagePhase.COMMITTED, StagePhase.CLEANUP_PENDING))
+        for (key in listOf("type", "operationId", "source", "database", "archiveSha256", "closedDatabaseSha256")) {
+            requireBackup(intent.getString(key) == metadata.getString(key))
+        }
+        val files = intent.getJSONArray("files")
+        requireBackup(files.length() == 1 && files.getJSONObject(0).getString("name") == name &&
+            files.getJSONObject(0).getString("sha256") == metadata.getString("closedDatabaseSha256"))
+        checkedInput()
+        requireBackup(DatabaseFileLifecycle.group(context.getDatabasePath(name)).isEmpty())
+        DatabaseFileLifecycle.record(context, "cleanup", name, intent.put("state", "DELETED")
+            .put("resumed", true).put("completedAt", System.currentTimeMillis()))
         return true
     }
 
@@ -155,10 +178,6 @@ internal class StageFileLifecycle private constructor(
                 DatabaseFileLifecycle.read(File(it, "state.json"))
             }
 
-        fun hasUncertainCommit(context: Context): Boolean = try {
-            records(context).any { it.getString("state") == StagePhase.COMMITTING.name }
-        } catch (_: Exception) { true }
-
         /** Null means the ownership records cannot be read. Keep all existing snapshots then. */
         fun protectedSnapshots(context: Context): Set<String>? = try {
             buildSet {
@@ -173,20 +192,27 @@ internal class StageFileLifecycle private constructor(
             }
         } catch (_: Exception) { null }
 
-        fun scan(context: Context, activeName: String, allowRemoval: Boolean,
-            discard: Set<String> = emptySet(), only: Set<String>? = null) {
-            val names = context.databaseList().map { it.removeSuffix("-wal").removeSuffix("-shm").removeSuffix("-journal") }.toSet()
+        fun groupNames(context: Context): Set<String> {
+            val names = context.databaseList().map { it.removeSuffix("-wal").removeSuffix("-shm").removeSuffix("-journal") }
             val known = root(context).listFiles().orEmpty().filter { it.name.matches(ids) }.map { "dfbackup-stage-${it.name}.db" }
-            for (name in (only ?: (names + known)).sorted()) {
+            return (names + known).filter { it.matches(databaseNames) }.toSet()
+        }
+
+        fun directory(context: Context, name: String): File? =
+            databaseNames.matchEntire(name)?.groupValues?.get(1)?.let { File(root(context), it) }
+
+        fun scan(context: Context, activeName: String, allowRemoval: Boolean,
+            discard: Set<String> = emptySet(), only: Set<String>? = null, fault: (String) -> Unit = {}) {
+            for (name in (only ?: groupNames(context)).sorted()) {
                 val token = databaseNames.matchEntire(name)?.groupValues?.get(1) ?: continue
                 val lease = try { DatabaseLease.acquire(context, name) } catch (_: Exception) { continue }
                 lease.use {
-                    try { inspect(context, activeName, name, token, allowRemoval, name in discard) } catch (_: Exception) { }
+                    try { inspect(context, activeName, name, token, allowRemoval, name in discard, fault) } catch (_: Exception) { }
                 }
             }
         }
 
-        private fun inspect(context: Context, activeName: String, name: String, token: String, allowRemoval: Boolean, discard: Boolean) {
+        private fun inspect(context: Context, activeName: String, name: String, token: String, allowRemoval: Boolean, discard: Boolean, fault: (String) -> Unit) {
             val folder = File(root(context), token)
             val main = context.getDatabasePath(name)
             val group = DatabaseFileLifecycle.group(main)
@@ -203,11 +229,14 @@ internal class StageFileLifecycle private constructor(
             val reason = when {
                 stage == null -> "UNKNOWN_OWNER"
                 metadata.optString("source") != activeName -> "DIFFERENT_OR_UNKNOWN_SOURCE"
-                group.isEmpty() -> "NO_DATABASE_CREATED_OR_REMOVAL_INTERRUPTED"
+                group.isEmpty() -> {
+                    if (allowRemoval && try { stage.reconcileRemoved(receipt) } catch (_: Exception) { false }) return
+                    "NO_DATABASE_CREATED_OR_REMOVAL_INTERRUPTED"
+                }
                 group != listOf(main) -> "RELATED_FILES_PRESENT"
                 !allowRemoval -> "ACTIVE_DATABASE_OR_COMMIT_UNCONFIRMED"
                 else -> try {
-                    if (stage.cleanup(main, group, discard)) return
+                    if (stage.cleanup(main, group, discard, fault)) return
                     "UNFINISHED_OR_PINNED"
                 } catch (_: Exception) { "DUPLICATE_OR_REMOVAL_NOT_CONFIRMED" }
             }

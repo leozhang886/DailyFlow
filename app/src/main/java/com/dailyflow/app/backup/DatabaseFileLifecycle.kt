@@ -25,7 +25,9 @@ internal object DatabaseFileLifecycle {
         file.canonicalFile == File(file.parentFile!!.canonicalFile, file.name)
 
     fun write(file: File, json: JSONObject) {
-        ActiveDatabase.writeAtomic(AtomicFile(file), json.toString().toByteArray(Charsets.UTF_8))
+        val expected = json.toString()
+        ActiveDatabase.writeAtomic(AtomicFile(file), expected.toByteArray(Charsets.UTF_8))
+        requireBackup(read(file).toString() == expected, "生命周期记录未能读回确认")
     }
 
     fun read(file: File): JSONObject {
@@ -65,21 +67,22 @@ internal object DatabaseFileLifecycle {
     } catch (_: Exception) { false }
 
     fun withHealthyDatabase(context: Context, name: String, db: SupportSQLiteDatabase, block: () -> Unit): Boolean {
+        if (ActiveDatabase.rescuePending(context) || DatabaseOpenSafety.blocked(context, name)) return false
         db.beginTransactionNonExclusive()
         try {
-            if (!healthy(context, name, db) || StageFileLifecycle.hasUncertainCommit(context)) return false
+            if (!healthy(context, name, db)) return false
             block()
             db.setTransactionSuccessful()
             return true
         } finally { db.endTransaction() }
     }
 
-    fun maintain(context: Context, name: String, db: SupportSQLiteDatabase, seal: File?) {
+    fun maintain(context: Context, name: String, db: SupportSQLiteDatabase, seal: File?, fault: (String) -> Unit = {}) {
         try {
             acquire(context).use {
                 val healthy = withHealthyDatabase(context, name, db) {
-                    StageFileLifecycle.scan(context, name, allowRemoval = true)
-                    if (seal != null) SealRetention.prune(context, name, seal)
+                    StageFileLifecycle.scan(context, name, allowRemoval = true, fault = fault)
+                    if (seal != null) SealRetention.prune(context, name, seal, fault)
                 }
                 if (!healthy) StageFileLifecycle.scan(context, name, allowRemoval = false)
             }

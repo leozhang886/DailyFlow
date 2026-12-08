@@ -62,7 +62,10 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                 }
                 val name = configuration.name
                 if (native == null && name != null && ActiveDatabase.validName(name)) {
-                    DatabaseFileLifecycle.maintain(configuration.context, name, opened, sealed)
+                    // The immutable seal operation completes once the actual native open succeeds.
+                    // A later process exit can leave the live connection without a close callback.
+                    try { sealed?.let(SealRetention::opened) } catch (_: Exception) { }
+                    DatabaseFileLifecycle.maintain(configuration.context, name, opened, sealed, fault)
                 }
                 native = opened
                 return opened
