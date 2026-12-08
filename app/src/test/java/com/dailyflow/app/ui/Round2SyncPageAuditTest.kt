@@ -29,12 +29,12 @@ import org.robolectric.annotation.*
 class Round2SyncPageAuditTest {
  @get:Rule val compose=createAndroidComposeRule<MainActivity>()
  private val app get()=compose.activity.application as DailyFlowApplication
- private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var model:BackupViewModel
+ private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var sync:RestoreSynchronizer;private lateinit var model:BackupViewModel
  private val store=ViewModelStore();private var fail=false;private var queued=false;private val jobs=mutableSetOf<String>()
  private val clock=Clock.fixed(Instant.parse("2030-01-01T07:00:00Z"),ZoneOffset.UTC)
  private fun wire(){
   val scheduler=object:ReminderScheduler{override fun cancel(alarm:ReminderAlarmEntity){};override fun schedule(alarm:ReminderAlarmEntity,atMillis:Long):String{if(fail)throw IOException("independent scheduler failure");return "EXACT"}}
-  val notifier=RecordingNotifier();val sync=RestoreSynchronizer(db,File(app.filesDir,"round2-page-sync"),scheduler,notifier,{},clock,queueWidgets={jobs.add(it)},widgetsNeeded={queued})
+  val notifier=RecordingNotifier();sync=RestoreSynchronizer(db,File(app.filesDir,"round2-page-sync"),scheduler,notifier,{},clock,queueWidgets={jobs.add(it)},widgetsNeeded={queued})
   engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
   manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE})
  }
@@ -62,7 +62,7 @@ class Round2SyncPageAuditTest {
   assertFalse(model.state.value.syncOutcome!!.completed);assertTrue(model.state.value.syncOutcome!!.failed>0);compose.onNodeWithTag("backupSyncRetry").assertExists()
  }
  @Test fun freshPageAfterReopeningQueuedRestoreMustExposePendingWork(){
-  queued=true;runBlocking{val uri=android.net.Uri.fromFile(File(app.cacheDir,"round2-page.dfbackup"));manager.export(uri);val p=manager.preview(uri);val result=manager.restore(p.token,true);assertTrue(result.synchronizationPending);assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);assertEquals(1,jobs.size);manager.discardPreview()}
+  queued=true;runBlocking{val uri=android.net.Uri.fromFile(File(app.cacheDir,"round2-page.dfbackup"));manager.export(uri);val p=manager.preview(uri);db.reminderDao().saveAlarm(sync.create(true));val result=manager.retrySynchronizationResult();assertFalse(result.completed);assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);assertEquals(1,jobs.size);manager.discardPreview()}
   db.close();db=DailyFlowDatabase.open(app,"round2-page.db");wire();render();settle()
   record("P1-fresh-queued-page","Persisted RESTORE_PENDING/QUEUED remains visible and retryable on a newly created page")
   assertNotNull("Pending restore synchronization disappeared after reopening Room and creating a new BackupPanel",model.state.value.syncOutcome)

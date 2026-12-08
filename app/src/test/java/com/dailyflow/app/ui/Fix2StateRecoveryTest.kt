@@ -38,6 +38,8 @@ class Fix2StateRecoveryTest {
  @get:Rule(order=1) val compose=createAndroidComposeRule<MainActivity>()
  @get:Rule val testName=org.junit.rules.TestName()
  private val app get()=compose.activity.application as DailyFlowApplication
+ private val fixture get()=isolatedMergeContext(app,"fix2-state")
+ private var faultSeen=false
  private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var sync:RestoreSynchronizer;private lateinit var model:BackupViewModel
  private val store=ViewModelStore();private val visible=mutableStateOf(true)
  @Volatile private var failSchedule=false
@@ -49,7 +51,7 @@ class Fix2StateRecoveryTest {
  private val jobs=java.util.Collections.synchronizedSet(mutableSetOf<String>())
  private val work=CoroutineScope(SupervisorJob()+Dispatchers.IO)
  private val day=LocalDate.of(2030,1,1);private val clock=Clock.fixed(Instant.parse("2030-01-01T07:00:00Z"),ZoneOffset.UTC)
- private val syncDir get()=File(app.filesDir,"fix2-sync")
+ private val syncDir get()=File(fixture.filesDir,"fix2-sync")
  private fun wire(){
   val scheduler=object:ReminderScheduler {
    override fun cancel(alarm:ReminderAlarmEntity){}
@@ -60,12 +62,12 @@ class Fix2StateRecoveryTest {
   }
   val notifier=RecordingNotifier();sync=RestoreSynchronizer(db,syncDir,scheduler,notifier,{},clock,queueWidgets={jobs.add(it)},widgetsNeeded={queued})
   engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
-  manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE},fault={if(it==failAt)throw IOException("synthetic private restore failure")})
+  manager=BackupManager(fixture,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE},fault={if(it==failAt){faultSeen=true;throw IOException("synthetic private restore failure")}})
  }
  @Before fun setup(){compose.runOnUiThread{resources.track(compose.activity)};runBlocking{
   // Let MainActivity finish opening the default database before starting this fixture.
   app.database.taskDao().taskCount()
-  db=DailyFlowDatabase.open(app,"fix2-page.db");db.taskDao().insertTask(TaskEntity("a","synthetic original task","sensitive fixture note",day,createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0));wire();engine.reconcile();calls.set(0)
+  db=DailyFlowDatabase.open(fixture);db.taskDao().insertTask(TaskEntity("a","synthetic original task","sensitive fixture note",day,createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0));wire();engine.reconcile();calls.set(0)
  }}
  private fun render(){compose.runOnUiThread{
   model=ViewModelProvider(store,BackupViewModel.Factory(manager))[BackupViewModel::class.java]
@@ -77,7 +79,7 @@ class Fix2StateRecoveryTest {
  private fun click(){compose.onNodeWithTag("backupSyncRetry").performScrollTo().performClick()}
  private fun error(){failSchedule=true;runBlocking{engine.reconcile();assertEquals("ERROR",db.reminderDao().alarm()!!.state)}}
  private fun backup():android.net.Uri {val uri=android.net.Uri.fromFile(File(app.cacheDir,"fix2-${UUID.randomUUID()}.dfbackup"));runBlocking{manager.export(uri)};return uri}
- private fun pending(){queued=true;val uri=backup();runBlocking{val p=manager.preview(uri);assertTrue(manager.restore(p.token,true).synchronizationPending);manager.discardPreview();assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)};assertEquals(1,jobs.size)}
+ private fun pending(){queued=true;val uri=backup();runBlocking{val p=manager.preview(uri);db.reminderDao().saveAlarm(sync.create(true));assertFalse(manager.retrySynchronizationResult().completed);manager.discardPreview();assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)};assertEquals(1,jobs.size)}
  private fun snapshots()=manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)}
  private fun rows():String=runBlocking{val all=JSONObject();for(table in BackupSchema.tables.filter{it.name!="reminder_alarm"}){val rows=JSONArray();db.openHelper.readableDatabase.query(table.selectSql).use{c->while(c.moveToNext()){val row=JSONArray();for(i in 0 until c.columnCount)row.put(if(c.isNull(i))JSONObject.NULL else c.getString(i));rows.put(row)}};all.put(table.name,rows)};all.toString()}
  private fun record(){
@@ -104,15 +106,15 @@ class Fix2StateRecoveryTest {
  @Test fun completedWidgetWorkRefreshesPendingPageFromDurableAcknowledgement(){pending();render();status(ReminderSyncStatus.QUEUED);runBlocking{RestoreSynchronizer.acknowledgeWidgets(syncDir,jobs.single(),true);engine.reconcile()};status(ReminderSyncStatus.ACCEPTED);assertFalse(model.state.value.restoreSyncPending);assertNotEquals("RESTORE_PENDING",runBlocking{db.reminderDao().alarm()!!.state})}
  @Test fun leavingAndReturningToPageKeepsPersistentError(){error();render();status(ReminderSyncStatus.FAILED);compose.runOnUiThread{visible.value=false};compose.onNodeWithText("页面已离开").assertExists();compose.runOnUiThread{visible.value=true};status(ReminderSyncStatus.FAILED);compose.onNodeWithTag("backupSyncRetry").assertIsEnabled();assertEquals("ERROR",runBlocking{db.reminderDao().alarm()!!.state})}
  @Test fun recreatedViewModelLoadsTheSameErrorFromRoom(){error();render();status(ReminderSyncStatus.FAILED);val old=model;compose.runOnUiThread{store.clear()};render();status(ReminderSyncStatus.FAILED);assertNotSame(old,model);compose.onNodeWithTag("backupSyncRetry").assertIsEnabled()}
- @Test fun databaseReopenAndNewViewModelKeepPendingWork(){pending();val saved=snapshots();render();status(ReminderSyncStatus.QUEUED);compose.runOnUiThread{store.clear()};runBlocking{manager.discardPreview()};db.close();db=DailyFlowDatabase.open(app,"fix2-page.db");wire();render();status(ReminderSyncStatus.QUEUED);assertEquals(saved,snapshots());assertTrue(model.state.value.restoreSyncPending)}
+ @Test fun databaseReopenAndNewViewModelKeepPendingWork(){pending();val saved=snapshots();render();status(ReminderSyncStatus.QUEUED);compose.runOnUiThread{store.clear()};runBlocking{manager.discardPreview()};db.close();db=DailyFlowDatabase.open(fixture);wire();render();status(ReminderSyncStatus.QUEUED);assertEquals(saved,snapshots());assertTrue(model.state.value.restoreSyncPending)}
  @Test fun retrySucceedsOnlyAfterDurableExactState(){error();render();status(ReminderSyncStatus.FAILED);failSchedule=false;click();status(ReminderSyncStatus.ACCEPTED);assertEquals("EXACT",runBlocking{db.reminderDao().alarm()!!.state});compose.onNodeWithTag("backupSyncRetry").assertDoesNotExist()}
  @Test fun failedRetryKeepsFailureAndDoesNotLeakExceptionText(){error();render();status(ReminderSyncStatus.FAILED);val before=calls.get();click();await{!model.state.value.busy&&calls.get()>before};assertFalse(model.state.value.syncOutcome!!.completed);assertEquals("ERROR",runBlocking{db.reminderDao().alarm()!!.state});compose.onNodeWithText("系统调度失败，请重试").assertExists();compose.onNodeWithText("synthetic private task text must never be displayed").assertDoesNotExist();compose.onNodeWithText("sensitive fixture note").assertDoesNotExist()}
- @Test fun restoreFailureRollsBackDataAndShowsOperationError(){val uri=backup();runBlocking{db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current data'")};render();ready();compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};val before=rows();failAt="before-commit";compose.runOnUiThread{model.restore(true)};await{!model.state.value.busy&&model.state.value.error!=null};assertEquals(before,rows());assertNull(model.state.value.result);compose.onNodeWithText("数据库已恢复，恢复前快照已验证保留。").assertDoesNotExist()}
+ @Test fun restoreFailureRollsBackDataAndShowsOperationError(){val uri=backup();runBlocking{db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current data'")};render();ready();compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};val before=rows();failAt="before-commit";compose.runOnUiThread{model.restore(true)};await{!model.state.value.busy&&model.state.value.error!=null};assertTrue(faultSeen);assertEquals(before,rows());assertNull(model.state.value.result);assertFalse(model.state.value.rescueRequested);compose.onNodeWithText("数据库已恢复，恢复前快照已验证保留。").assertDoesNotExist()}
  @Test fun unverifiedWalDisablesRetryAndPreservesAllOriginalBytes(){
-  db.close();val name="dailyflow-restored-${UUID.randomUUID().toString().replace("-","")}.db";val main=app.getDatabasePath(name);runBlocking{Round2AuditSupport.seedWal(app,main)}
+  db.close();val name="dailyflow-restored-${UUID.randomUUID().toString().replace("-","")}.db";val main=fixture.getDatabasePath(name);runBlocking{Round2AuditSupport.seedWal(fixture,main)}
   RandomAccessFile(File(main.path+"-wal"),"rw").use{it.seek(24);val value=it.readByte();it.seek(24);it.writeByte(value.toInt() xor 1)}
   val before=Round2AuditSupport.hashes(main);val kept=File(System.getProperty("user.dir"),"build/fix2-state-evidence/${testName.methodName}/raw-before");Round2AuditSupport.copyGroup(main,kept)
-  db=DailyFlowDatabase.open(app,name);wire();calls.set(0);render();await{model.state.value.syncRecoveryRequired};compose.onNodeWithTag("backupSyncRetry").assertIsNotEnabled();compose.runOnUiThread{repeat(5){model.retrySync()}};runBlocking{assertFalse(manager.retrySynchronizationResult().completed)};assertEquals(0,calls.get());assertEquals(before,Round2AuditSupport.hashes(main));assertTrue(DatabaseOpenSafety.blocked(app,name));assertTrue(File(app.filesDir,"data-rescue").listFiles()!!.any{it.name.startsWith("preflight-")})
+  db=DailyFlowDatabase.open(fixture,name);wire();calls.set(0);render();await{model.state.value.syncRecoveryRequired};compose.onNodeWithTag("backupSyncRetry").assertIsNotEnabled();compose.runOnUiThread{repeat(5){model.retrySync()}};runBlocking{assertFalse(manager.retrySynchronizationResult().completed)};assertEquals(0,calls.get());assertEquals(before,Round2AuditSupport.hashes(main));assertTrue(DatabaseOpenSafety.blocked(fixture,name));assertTrue(File(fixture.filesDir,"data-rescue").listFiles()!!.any{it.name.startsWith("preflight-")})
  }
  @Test fun rapidClicksStartOneRetryAndKeepTheButtonDisabledWhileBusy(){error();render();status(ReminderSyncStatus.FAILED);failSchedule=false;gate=true;val before=calls.get();compose.runOnUiThread{repeat(20){model.retrySync()}};await{entered.count==0L};assertTrue(model.state.value.busy);compose.onNodeWithTag("backupSyncRetry").assertIsNotEnabled();release.countDown();status(ReminderSyncStatus.ACCEPTED);assertEquals(1,calls.get()-before);assertEquals(1,maximum.get())}
  @Test fun retryRacingWithTaskDeletionCannotPublishAnOldSuccess(){
@@ -124,10 +126,27 @@ class Fix2StateRecoveryTest {
  @Test fun continuingSyncNeverReplacesCommittedEditsOrExistingSnapshots(){pending();runBlocking{db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='edited after committed restore'")};val before=rows();val saved=snapshots();render();status(ReminderSyncStatus.QUEUED);runBlocking{RestoreSynchronizer.acknowledgeWidgets(syncDir,jobs.single(),true)};click();status(ReminderSyncStatus.ACCEPTED);compose.runOnUiThread{repeat(5){model.retrySync()}};ready();assertEquals(before,rows());assertEquals(saved,snapshots());assertEquals("edited after committed restore",runBlocking{db.taskDao().task("a")!!.title});assertEquals(1,jobs.size)}
  @Test fun missingSynchronizationJournalKeepsCommittedDataAndReportsFailure(){pending();val token=jobs.single();File(syncDir,"sync-${token.substringBefore('.')}.json").delete();val before=rows();val saved=snapshots();render();await{model.state.value.syncRecoveryRequired};assertFalse(model.state.value.syncOutcome!!.completed);assertEquals(ReminderSyncStatus.FAILED,model.state.value.syncOutcome!!.status);compose.onNodeWithTag("backupSyncRetry").assertIsNotEnabled();runBlocking{assertFalse(manager.retrySynchronizationResult().completed)};assertEquals("RESTORE_PENDING",runBlocking{db.reminderDao().alarm()!!.state});assertEquals(before,rows());assertEquals(saved,snapshots());assertTrue(model.state.value.restoreSyncPending)}
  @Test fun workerFailureWithSameAlarmTokenUpdatesPendingState(){pending();render();status(ReminderSyncStatus.QUEUED);runBlocking{RestoreSynchronizer.acknowledgeWidgets(syncDir,jobs.single(),false);val alarm=db.reminderDao().alarm()!!;db.reminderDao().saveAlarm(alarm.copy(detail="桌面刷新失败，等待重试"))};status(ReminderSyncStatus.FAILED);assertTrue(model.state.value.restoreSyncPending);assertFalse(model.state.value.syncOutcome!!.completed);compose.onNodeWithText("继续系统同步").assertExists()}
- @Test fun failedPreRestoreSnapshotPreservesThreeExistingSnapshots(){val uri=backup();runBlocking{val p=manager.preview(uri);repeat(3){manager.restore(p.token,true)};manager.discardPreview()};val before=snapshots();assertEquals(3,before.size);render();ready();compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};failAt="snapshot-start";compose.runOnUiThread{model.restore(true)};await{!model.state.value.busy&&model.state.value.error!=null};assertEquals(before,snapshots());assertNull(model.state.value.result)}
+ @Test fun failedPreRestoreSnapshotPreservesThreeExistingSnapshots(){val uri=backup();runBlocking{repeat(3){index->val file=File(manager.directory,"DailyFlow-pre-restore-${index+1}-${UUID.randomUUID().toString().replace("-","")}.dfbackup");manager.export(android.net.Uri.fromFile(file))};manager.discardPreview()};val before=snapshots();assertEquals(3,before.size);render();ready();compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};failAt="snapshot-start";compose.runOnUiThread{model.restore(true)};await{!model.state.value.busy&&model.state.value.error!=null};assertTrue(faultSeen);assertEquals(before,snapshots());assertNull(model.state.value.result)}
  @Test fun normalEmptyReminderStateIsReadableAndHasNoRetryAction(){runBlocking{engine.mutate{db.taskDao().deleteTask("a")}};render();status(ReminderSyncStatus.NOT_NEEDED);compose.onNodeWithText("无需同步提醒").assertExists();compose.onNodeWithTag("backupSyncRetry").assertDoesNotExist()}
  @Test fun unknownPersistedStateIsNotACompletionOrSensitiveLog(){runBlocking{val alarm=db.reminderDao().alarm()!!;db.reminderDao().saveAlarm(alarm.copy(state="FUTURE_UNKNOWN",detail="private task detail must not leak"))};render();status(ReminderSyncStatus.FAILED);compose.onNodeWithText("调度状态无法确认").assertExists();compose.onNodeWithText("private task detail must not leak").assertDoesNotExist();compose.onNodeWithTag("backupSyncRetry").assertIsEnabled()}
  @Test fun notificationPermissionFailureHasAnActionableReason(){runBlocking{val alarm=db.reminderDao().alarm()!!;db.reminderDao().saveAlarm(alarm.copy(state="NOTIFICATIONS_BLOCKED"))};render();status(ReminderSyncStatus.FAILED);compose.onNodeWithText("通知或渠道未授权，调度未完成").assertExists();compose.onNodeWithTag("backupSyncRetry").assertIsEnabled();assertFalse(model.state.value.syncOutcome!!.completed)}
  @Test fun pendingStateDisablesAnotherFullRestoreEvenAfterValidPreview(){val uri=backup();pending();render();status(ReminderSyncStatus.QUEUED);compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};compose.onNodeWithTag("backupMerge").assertIsNotEnabled();compose.onNodeWithTag("backupRestore").assertIsNotEnabled();compose.onNodeWithTag("backupExport").assertIsNotEnabled();compose.onNodeWithTag("backupSyncRetry").assertIsEnabled()}
  @Test fun invalidJournalOffersConfirmedSealedRescueInsteadOfNormalReplacement(){val uri=backup();pending();File(syncDir,"sync-${jobs.single().substringBefore('.')}.json").delete();val before=rows();render();await{model.state.value.syncRecoveryRequired};compose.runOnUiThread{model.preview(uri)};await{!model.state.value.busy&&model.state.value.preview!=null};compose.onNodeWithTag("backupMerge").assertIsNotEnabled();compose.onNodeWithTag("backupRestore").performScrollTo().performClick();compose.onNodeWithTag("backupRestoreNext").performClick();compose.onNodeWithText("保存救援计划").assertExists();compose.onNodeWithText("确认完整恢复").assertDoesNotExist();compose.onNodeWithText("取消").performClick();assertEquals(before,rows());assertFalse(ActiveDatabase.rescuePending(app))}
+ @Test fun preparedRestoreUiWaitsForColdActivationInsteadOfClaimingSuccess(){
+  val uri=backup();render();ready();compose.runOnUiThread{model.preview(uri)}
+  await{!model.state.value.busy&&model.state.value.preview!=null}
+  compose.runOnUiThread{model.restore(true)};await{!model.state.value.busy&&model.state.value.result!=null}
+  assertTrue(model.state.value.result!!.activationPending);assertTrue(model.state.value.rescueRequested)
+  assertFalse(model.state.value.syncOutcome!!.completed);assertEquals(ReminderSyncStatus.QUEUED,model.state.value.syncOutcome!!.status)
+  assertTrue(ActiveDatabase.rescuePending(fixture));compose.onNodeWithTag("backupRescueRestart").assertExists()
+  compose.onNodeWithTag("backupExport").assertIsNotEnabled()
+ }
+ @Test fun reconstructedViewModelFindsDurableActivationPlanAndRestartEntry(){
+  val uri=backup();runBlocking{val preview=manager.preview(uri);assertTrue(manager.restore(preview.token,true).activationPending)}
+  render();ready();assertTrue(model.state.value.rescueRequested);assertFalse(model.state.value.syncOutcome!!.completed)
+  compose.runOnUiThread{store.clear()};render();ready()
+  assertTrue(model.state.value.rescueRequested);assertNull(model.state.value.result)
+  compose.onNodeWithTag("backupRescueRestart").assertExists();compose.onNodeWithTag("backupExport").assertIsNotEnabled()
+ }
+
 }

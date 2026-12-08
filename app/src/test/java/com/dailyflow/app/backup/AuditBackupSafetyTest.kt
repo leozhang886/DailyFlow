@@ -44,10 +44,10 @@ class AuditBackupSafetyTest {
     private val archive get()=File(ctx.cacheDir,"audit.dfbackup")
     private val uri get()=Uri.fromFile(archive)
     private val out get()=File(System.getProperty("user.dir"),"build/audit-evidence-confirmation/${testName.methodName}").apply{mkdirs()}
-    @Before fun setup()=runBlocking {db=Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build();wire();seed()}
+    @Before fun setup()=runBlocking {db=if(testName.methodName.startsWith("e")||testName.methodName.startsWith("z"))Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build() else DailyFlowDatabase.open(ctx);wire();seed()}
     private fun wire(){
         val port=object:ReminderScheduler by scheduler {override fun schedule(alarm:ReminderAlarmEntity,atMillis:Long):String{if(failSchedule)throw IOException("audit scheduler unavailable");return scheduler.schedule(alarm,atMillis)}}
-        sync=RestoreSynchronizer(db,File(ctx.filesDir,"audit-sync"),port,notifier,{if(failWidgets)throw IOException("audit widget unavailable");widgets++},clock)
+        sync=RestoreSynchronizer(db,File(ctx.filesDir,"backup-sync"),port,notifier,{if(failWidgets)throw IOException("audit widget unavailable");widgets++},clock)
         engine=ReminderEngine(db,port,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
         manager=BackupManager(ctx,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE},fault={if(it==failAt)throw IOException("audit write failure");if(it==cancelAt)throw CancellationException("audit interruption")})
     }
@@ -66,13 +66,18 @@ class AuditBackupSafetyTest {
         };engine.reconcile()
     }
     private fun dump()=BackupSchema.tables.associate{t->t.name to db.openHelper.readableDatabase.query(t.selectSql).use{c->buildList{while(c.moveToNext())add(t.columns.mapIndexed{i,col->if(c.isNull(i))null else if(col.integer)c.getLong(i) else c.getString(i)})}}}
-    private fun userRows()=dump().filterKeys{it!="reminder_alarm"}
+    private fun userRows()=dump().filterKeys{it!="reminder_alarm"}.mapValues{(name,rows)->if(name=="tasks")rows.map{r->r.filterIndexed{i,_->BackupSchema.table("tasks").columns[i].name!="stateRevision"}}else rows}
     private suspend fun saved():ImportPreview{manager.export(uri);return manager.preview(uri)}
     private suspend fun emptyLive(){db.withTransaction{for(t in BackupSchema.tables.asReversed())db.openHelper.writableDatabase.execSQL("DELETE FROM `${t.name}`")}}
     private suspend fun reject(block:suspend()->Unit){try{block();fail("audit expected safe rejection")}catch(_:BackupFailure){}}
     private fun decoded(file:File=archive):Map<String,List<List<Any?>>> {val u=BackupFormat.unpack(file,File(ctx.cacheDir,"read-${java.util.UUID.randomUUID()}"));val rows=BackupSchema.tablesFor(u.manifest.databaseSchemaVersion).associate{it.name to mutableListOf<List<Any?>>()}.toMutableMap();BackupFormat.readRows(u.data,u.manifest){t,r->rows.getOrPut(t.name){mutableListOf()}.add(r)};return rows}
     private fun zip(entries:Map<String,ByteArray>):File=File(ctx.cacheDir,"forged-${java.util.UUID.randomUUID()}.dfbackup").also{f->ZipOutputStream(f.outputStream()).use{z->entries.forEach{(n,b)->z.putNextEntry(ZipEntry(n));z.write(b);z.closeEntry()}}}
     private fun entries():Map<String,ByteArray> = ZipFile(archive).use{z->z.entries().asSequence().associate{it.name to z.getInputStream(it).readBytes()}}
+    // New restore contract: observe the activated file only after a real close and cold-start switch.
+    private suspend fun complete(result:ImportResult)=completeMergedFixture(ctx,db,manager,result,clock,
+        reopened={db=it;wire()},finish={if(cancelAt=="after-commit")throw CancellationException("SYNTHETIC stop after cold commit before synchronization") else engine.retrySynchronizationReport(sync::pendingState)})
+    private suspend fun restore(token:String,confirmed:Boolean)=complete(manager.restore(token,confirmed))
+    private suspend fun merge(token:String)=complete(manager.merge(token))
     @After fun evidence()=runBlocking {
         try{out.resolve("database-final.json").writeText(JSONObject(dump()).toString(),Charsets.UTF_8)}catch(_:Exception){}
         val method=this@AuditBackupSafetyTest.javaClass.getMethod(testName.methodName);val info=method.getAnnotation(AuditCase::class.java)
@@ -105,25 +110,38 @@ class AuditBackupSafetyTest {
     fun a05_cancelledExportCanBeRetried()=runBlocking {val before=dump();try{manager.export(uri){if(it.records>0)throw CancellationException("audit cancel")};fail()}catch(_:CancellationException){};assertEquals(before,dump());assertEquals(10L,manager.export(uri).records)}
 
     @Test @AuditCase("三次连续合并","清空目标后同一预览合并三次","只新增9行，后两次无新增无冲突")
-    fun b01_tripleImportIsIdempotent()=runBlocking {val p=saved();emptyLive();val first=manager.merge(p.token);val rows=userRows();val second=manager.merge(p.token);val third=manager.merge(p.token);assertEquals(9L,first.added);assertEquals(0L,second.added+third.added+second.conflicts+third.conflicts);assertEquals(9L,third.existing);assertEquals(rows,userRows())}
+    fun b01_tripleImportIsIdempotent()=runBlocking {val p=saved();emptyLive();val first=merge(p.token);val rows=userRows();val second=merge(manager.preview(uri).token);val third=merge(manager.preview(uri).token);assertEquals(9L,first.added);assertEquals(0L,second.added+third.added+second.conflicts+third.conflicts);assertEquals(9L,third.existing);assertEquals(rows,userRows())}
     @Test @AuditCase("并发重复合并","空目标，两协程同token","新增合计9行，外键有效且无重复")
-    fun b02_parallelImportHasOneLogicalInsert()=runBlocking {val p=saved();emptyLive();val results=awaitAll(async(Dispatchers.Default){manager.merge(p.token)},async(Dispatchers.Default){manager.merge(p.token)});assertEquals(9L,results.sumOf{it.added});assertEquals(1,db.taskDao().taskCount());BackupSchema.checkDatabase(db.openHelper.readableDatabase)}
+    fun b02_parallelImportHasOneLogicalInsert()=runBlocking {
+        val p=saved();emptyLive()
+        val attempts=supervisorScope{listOf(async(Dispatchers.Default){runCatching{manager.merge(p.token)}},async(Dispatchers.Default){runCatching{manager.merge(p.token)}}).awaitAll()}
+        assertEquals(1,attempts.count{it.isSuccess});assertEquals(1,attempts.count{it.isFailure})
+        val result=complete(attempts.single{it.isSuccess}.getOrThrow())
+        assertEquals(9L,result.added);assertEquals(1,db.taskDao().taskCount());BackupSchema.checkDatabase(db.openHelper.readableDatabase)
+    }
+
     @Test @AuditCase("不同日期重复任务关联","规则版本、明日例外和提醒","合并后日期及taskId关联保持")
-    fun b03_recurrenceDatesRemainAssociated()=runBlocking {val p=saved();emptyLive();manager.merge(p.token);assertEquals(day.plusDays(1),db.taskDao().exception("a",day.plusDays(1))!!.date);assertEquals(day.plusDays(7),db.taskDao().versions("a").single().effectiveFrom);assertEquals(day.plusDays(1),db.reminderDao().overrides().single().date)}
+    fun b03_recurrenceDatesRemainAssociated()=runBlocking {val p=saved();emptyLive();merge(p.token);assertEquals(day.plusDays(1),db.taskDao().exception("a",day.plusDays(1))!!.date);assertEquals(day.plusDays(7),db.taskDao().versions("a").single().effectiveFrom);assertEquals(day.plusDays(1),db.reminderDao().overrides().single().date)}
     @Test @AuditCase("分类ID冲突传播","同分类ID改名，其他传入图相同","分类及整个当前任务图不被覆盖")
-    fun b04_categoryCollisionSkipsIncomingGraph()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE categories SET name='current category'");val before=userRows();val result=manager.merge(p.token);assertTrue(result.conflicts>=8);assertEquals(before,userRows());assertTrue(result.explanations.isNotEmpty())}
+    fun b04_categoryCollisionSkipsIncomingGraph()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE categories SET name='current category'");val before=userRows();val result=merge(p.token);assertTrue(result.conflicts>=8);assertEquals(before,userRows());assertTrue(result.explanations.isNotEmpty())}
     @Test @AuditCase("规则关联冲突","同taskId的interval不同","保留当前规则与任务图")
-    fun b05_ruleCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE recurrence_rules SET interval=4");val before=userRows();assertTrue(manager.merge(p.token).conflicts>0);assertEquals(before,userRows())}
+    fun b05_ruleCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE recurrence_rules SET interval=4");val before=userRows();assertTrue(merge(p.token).conflicts>0);assertEquals(before,userRows())}
     @Test @AuditCase("完成历史关联冲突","同taskId日期完成值不同","保留当前完成记录")
-    fun b06_historyCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.taskDao().saveDayState(TaskDayStateEntity("a",day,true,500));val before=userRows();assertTrue(manager.merge(p.token).conflicts>0);assertEquals(before,userRows())}
+    fun b06_historyCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.taskDao().saveDayState(TaskDayStateEntity("a",day,true,500));val before=userRows();assertTrue(merge(p.token).conflicts>0);assertEquals(before,userRows())}
     @Test @AuditCase("提醒关联冲突","同taskId分钟不同","不覆盖当前分钟或错误拼接")
-    fun b07_reminderCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.reminderDao().saveRule(ReminderRuleEntity("a",true,900,0));val before=userRows();assertTrue(manager.merge(p.token).conflicts>0);assertEquals(before,userRows())}
+    fun b07_reminderCollisionDoesNotOverwrite()=runBlocking {val p=saved();db.reminderDao().saveRule(ReminderRuleEntity("a",true,900,0));val before=userRows();assertTrue(merge(p.token).conflicts>0);assertEquals(before,userRows())}
     @Test @AuditCase("同标题同时间不同ID","第二个任务复制title和createdAt，ID为b","两个不同任务均保留")
-    fun b08_sameTitleAndCreatedAtDoNotDeduplicateIds()=runBlocking {val p=saved();emptyLive();db.taskDao().insertTask(TaskEntity("b","中文🙂 العربية","different",day,createdAt=17,updatedAt=18));manager.merge(p.token);assertEquals(setOf("a","b"),db.taskDao().tasksForOrdering().map{it.id}.toSet())}
+    fun b08_sameTitleAndCreatedAtDoNotDeduplicateIds()=runBlocking {val p=saved();emptyLive();db.taskDao().insertTask(TaskEntity("b","中文🙂 العربية","different",day,createdAt=17,updatedAt=18));merge(p.token);assertEquals(setOf("a","b"),db.taskDao().tasksForOrdering().map{it.id}.toSet())}
     @Test @AuditCase("合并更新阶段失败回滚","新任务插入后更新revision抛IO错误","所有十表回到执行前")
-    fun b09_revisionUpdateFailureRollsBackMerge()=runBlocking {val p=saved();emptyLive();val before=dump();failAt="update:tasks";reject{manager.merge(p.token)};assertEquals(before,dump())}
+    fun b09_revisionUpdateFailureRollsBackMerge()=runBlocking {val p=saved();emptyLive();val before=dump();failAt="update:tasks";reject{merge(p.token)};assertEquals(before,dump())}
     @Test @AuditCase("只缺子记录的合并","移除当前例外而保留任务，其余相同","补回1条并使旧操作版本失效，重复新增0")
-    fun b10_newChildInvalidatesOldWidgetRevision()=runBlocking {val p=saved();db.taskDao().deleteException("a",day.plusDays(1));val old=db.taskDao().task("a")!!.stateRevision;assertEquals(1L,manager.merge(p.token).added);assertTrue(db.taskDao().task("a")!!.stateRevision>old);assertEquals(0L,manager.merge(p.token).added)}
+    fun b10_newChildInvalidatesOldWidgetRevision()=runBlocking {
+        val p=saved();db.taskDao().deleteException("a",day.plusDays(1));val old=db.taskDao().task("a")!!.stateRevision
+        val result=merge(p.token);assertEquals(1L,result.added);assertEquals(0L,result.conflicts)
+        assertNotNull(db.taskDao().exception("a",day.plusDays(1)));assertTrue(db.taskDao().task("a")!!.stateRevision>old)
+        assertTrue(manager.preservedConflicts().isEmpty())
+        assertEquals(0L,merge(manager.preview(uri).token).added)
+    }
 
     @Test @AuditCase("空文件拒绝","0字节dfbackup","不改变当前十表")
     fun c01_emptyFileCannotTouchLiveDatabase()=runBlocking {val before=dump();archive.writeBytes(byteArrayOf());reject{manager.preview(uri)};assertEquals(before,dump())}
@@ -134,7 +152,7 @@ class AuditBackupSafetyTest {
     @Test @AuditCase("SHA不符拒绝","数据有效JSON改变而不重算manifest","校验失败，当前库完全不变")
     fun c04_semanticDataTamperFailsHash()=runBlocking {saved();val e=entries().toMutableMap();e["data.json"]=e.getValue("data.json").toString(Charsets.UTF_8).replace("exception note","changed note").toByteArray();val before=dump();reject{manager.preview(Uri.fromFile(zip(e)))};assertEquals(before,dump())}
     @Test @AuditCase("预览后源文档变化隔离","有效预览后外部URI文件改写","操作只使用已验证的私有副本")
-    fun c05_externalDocumentChangeDoesNotAlterVerifiedPreview()=runBlocking {val p=saved();archive.writeText("replaced externally");emptyLive();manager.merge(p.token);assertEquals("line1\n日本語\\\"",db.taskDao().task("a")!!.note)}
+    fun c05_externalDocumentChangeDoesNotAlterVerifiedPreview()=runBlocking {val p=saved();archive.writeText("replaced externally");emptyLive();merge(p.token);assertEquals("line1\n日本語\\\"",db.taskDao().task("a")!!.note)}
     @Test @AuditCase("目标返回另一个有效ZIP也不能报导出成功","写入正常，读回返回不同时间清单的有效备份","完整文件SHA拒绝，而非只看ZIP可读")
     fun c06_differentValidReadbackIsNotExportSuccess()=runBlocking {
         saved();val alternate=archive.readBytes();clock.now=clock.now.plusSeconds(5)
@@ -143,21 +161,21 @@ class AuditBackupSafetyTest {
     }
 
     @Test @AuditCase("自动前快照失败中止恢复","先建立3份快照，再在快照开始抛IO错误","旧3份哈希及当前数据全部不变")
-    fun d01_preSnapshotFailurePreservesThreePriorSnapshots()=runBlocking {val p=saved();repeat(3){manager.restore(p.token,true)};val hashes=manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)};db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");val before=dump();failAt="snapshot-start";reject{manager.restore(p.token,true)};assertEquals(before,dump());assertEquals(hashes,manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)})}
+    fun d01_preSnapshotFailurePreservesThreePriorSnapshots()=runBlocking {val p=saved();repeat(3){restore(manager.preview(uri).token,true)};val hashes=manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)};db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");val before=dump();val fresh=manager.preview(uri);failAt="snapshot-start";reject{restore(fresh.token,true)};assertEquals(before,dump());assertEquals(hashes,manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)})}
     @Test @AuditCase("事务提交前取消回滚","before-commit抛协程取消","十表及原游标完全回滚")
-    fun d02_cancelBeforeCommitRollsBackAllTables()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");val before=dump();cancelAt="before-commit";try{manager.restore(p.token,true);fail()}catch(_:CancellationException){};assertEquals(before,dump())}
+    fun d02_cancelBeforeCommitRollsBackAllTables()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");val before=dump();cancelAt="before-commit";try{restore(p.token,true);fail()}catch(_:CancellationException){};assertEquals(before,dump())}
     @Test @AuditCase("提交后中断重开","文件Room，after-commit取消，然后新对象重开","已提交数据完整且持久标记继续完成同步")
-    fun d03_cancelAfterCommitResumesAfterFileReopen()=runBlocking {manager.discardPreview();db.close();db=DailyFlowDatabase.open(ctx,"audit-reopen.db");wire();seed();val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");cancelAt="after-commit";try{manager.restore(p.token,true);fail()}catch(_:CancellationException){};assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);manager.discardPreview();db.close();db=DailyFlowDatabase.open(ctx,"audit-reopen.db");cancelAt=null;wire();engine.reconcile();assertEquals("中文🙂 العربية",db.taskDao().task("a")!!.title);assertNotEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)}
+    fun d03_cancelAfterCommitResumesAfterFileReopen()=runBlocking {val p=saved();db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current'");cancelAt="after-commit";try{restore(p.token,true);fail()}catch(_:CancellationException){};assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);manager.discardPreview();db.close();db=DailyFlowDatabase.open(ctx);cancelAt=null;wire();engine.reconcile();assertEquals("current",db.taskDao().task("a")!!.title);assertTrue(manager.preservedConflicts().isNotEmpty());assertNotEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)}
     @Test @AuditCase("小组件刷新失败保存同步标记","恢复时widget回调抛IO错误","数据已提交、同步pending；恢复回调后成功")
-    fun d04_widgetFailureRetainsDurableRetry()=runBlocking {val p=saved();failWidgets=true;assertTrue(manager.restore(p.token,true).synchronizationPending);assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);failWidgets=false;assertTrue(manager.retrySynchronization());assertTrue(widgets>0)}
+    fun d04_widgetFailureRetainsDurableRetry()=runBlocking {val p=saved();failWidgets=true;assertTrue(restore(p.token,true).synchronizationPending);assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state);failWidgets=false;assertTrue(manager.retrySynchronization());assertTrue(widgets>0)}
     @Test @AuditCase("同步日志丢失失败关闭","提交后取消，再删除指向的测试日志","保持pending与用户数据，不偷偷初始化")
-    fun d05_missingJournalDoesNotReinitializeUserData()=runBlocking {val p=saved();cancelAt="after-commit";try{manager.restore(p.token,true);fail()}catch(_:CancellationException){};val marker=db.reminderDao().alarm()!!;File(ctx.filesDir,"audit-sync/sync-${marker.token.substringBefore('.')}.json").delete();val before=dump();assertFalse(manager.retrySynchronization());assertEquals(before,dump())}
+    fun d05_missingJournalDoesNotReinitializeUserData()=runBlocking {val p=saved();cancelAt="after-commit";try{restore(p.token,true);fail()}catch(_:CancellationException){};val marker=db.reminderDao().alarm()!!;File(ctx.filesDir,"backup-sync/sync-${marker.token.substringBefore('.')}.json").delete();val before=dump();assertFalse(manager.retrySynchronization());assertEquals(before,dump())}
     @Test @AuditCase("CLAIMED去重在恢复后不能倒退","旧备份后当前账本CLAIMED，时间到期","不重发不降为FAILED")
-    fun d06_claimedNotificationIsNotReplayedByRestore()=runBlocking {val p=saved();clock.now=Instant.parse("2030-01-01T10:05:00Z");db.reminderDao().saveDelivery(ReminderDeliveryEntity("a",day,clock.millis(),"CLAIMED"));manager.restore(p.token,true);repeat(3){engine.reconcile()};assertTrue(notifier.posted.isEmpty());assertEquals("CLAIMED",db.reminderDao().deliveries().single{it.taskId=="a"}.status)}
+    fun d06_claimedNotificationIsNotReplayedByRestore()=runBlocking {val p=saved();clock.now=Instant.parse("2030-01-01T10:05:00Z");db.reminderDao().saveDelivery(ReminderDeliveryEntity("a",day,clock.millis(),"CLAIMED"));restore(p.token,true);repeat(3){engine.reconcile()};assertTrue(notifier.posted.isEmpty());assertEquals("CLAIMED",db.reminderDao().deliveries().single{it.taskId=="a"}.status)}
     @Test @AuditCase("有效迟到恢复token失效保护","备份游标晚5分钟后恢复，投递旧token再新token","旧token无效，新token只投递一次")
-    fun d07_lateRestoreDropsOldTokenButNotPendingDelivery()=runBlocking {val p=saved();val old=db.reminderDao().alarm()!!;clock.now=Instant.parse("2030-01-01T10:05:00Z");manager.restore(p.token,true);val a=db.reminderDao().alarm()!!;assertNotEquals(old.token,a.token);engine.fire(old.taskId,old.date,old.token);assertTrue(notifier.posted.isEmpty());engine.fire(a.taskId,a.date,a.token);assertEquals(1,notifier.posted.size)}
+    fun d07_lateRestoreDropsOldTokenButNotPendingDelivery()=runBlocking {val p=saved();val old=db.reminderDao().alarm()!!;clock.now=Instant.parse("2030-01-01T10:05:00Z");restore(p.token,true);val a=db.reminderDao().alarm()!!;assertNotEquals(old.token,a.token);engine.fire(old.taskId,old.date,old.token);assertTrue(notifier.posted.isEmpty());engine.fire(a.taskId,a.date,a.token);assertEquals(1,notifier.posted.size)}
     @Test @AuditCase("调度仍失败时不能报告同步成功","scheduler持续抛IO错误，恢复后点重试","retrySynchronization必须返回false且保留错误状态")
-    fun d08_schedulerFailureMustNotReportRetrySuccess()=runBlocking {val p=saved();failSchedule=true;assertTrue(manager.restore(p.token,true).synchronizationPending);assertEquals("ERROR",db.reminderDao().alarm()!!.state);val reported=manager.retrySynchronization();out.resolve("retry.json").writeText(JSONObject().put("reportedComplete",reported).put("actualAlarmState",db.reminderDao().alarm()!!.state).toString());assertFalse("Retry must not report success while system scheduling is still ERROR",reported)}
+    fun d08_schedulerFailureMustNotReportRetrySuccess()=runBlocking {val p=saved();failSchedule=true;assertTrue(restore(p.token,true).synchronizationPending);assertEquals("ERROR",db.reminderDao().alarm()!!.state);val reported=manager.retrySynchronization();out.resolve("retry.json").writeText(JSONObject().put("reportedComplete",reported).put("actualAlarmState",db.reminderDao().alarm()!!.state).toString());assertFalse("Retry must not report success while system scheduling is still ERROR",reported)}
 
     private suspend fun rescuePlan():Pair<ImportPreview,File>{val p=saved();val original=ctx.getDatabasePath("dailyflow.db");original.parentFile!!.mkdirs();original.writeBytes("corrupted-original".repeat(20).toByteArray());File(original.path+"-wal").writeText("valuable WAL evidence");File(original.path+"-shm").writeText("SHM evidence");DamageRescue.queue(ctx,archive,p);return p to original}
     private fun rescueHashes(file:File)=listOf("","-wal","-shm").map{File(file.path+it)}.filter{it.isFile}.associate{it.name to BackupFormat.sha(it)}
@@ -166,7 +184,7 @@ class AuditBackupSafetyTest {
     @Test @AuditCase("热进程救援拒绝","coldStart=false","不封存、不激活、不改原件")
     fun e02_hotRescueCannotTouchOriginal()=runBlocking {val (_,file)=rescuePlan();val before=rescueHashes(file);reject{DamageRescue.perform(ctx,false,freeBytes={Long.MAX_VALUE})};assertEquals(before,rescueHashes(file));assertFalse(File(ctx.filesDir,"active-data.json").exists())}
     @Test @AuditCase("截断原库保留","原库7字节，WAL/SHM存在，有有效备份","原件不变，恢复独立新库及关系")
-    fun e03_truncatedOriginalRemainsByteIdentical()=runBlocking {val (_,file)=rescuePlan();file.writeBytes("SQLite ".toByteArray());val before=rescueHashes(file);val result=DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE});assertEquals(before,rescueHashes(file));assertEquals(1L,result.tasksRestored);assertNotEquals("dailyflow.db",result.activatedDatabase)}
+    fun e03_truncatedOriginalRemainsByteIdentical()=runBlocking {val (_,file)=rescuePlan();file.writeBytes("SQLite ".toByteArray());val before=rescueHashes(file);reject{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})};assertEquals(before,rescueHashes(file));assertFalse(File(ctx.filesDir,"active-data.json").exists());assertTrue(ActiveDatabase.rescuePending(ctx))}
     @Test @AuditCase("封存中途失败","第二个seal-copy故障","原件不变、无激活、失败计划保留")
     fun e04_partialSealFailureDoesNotActivate()=runBlocking {val (_,file)=rescuePlan();val before=rescueHashes(file);var copies=0;reject{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE},fault={if(it=="seal-copy"&&++copies==2)throw IOException("audit copy")})};assertEquals(before,rescueHashes(file));assertTrue(ActiveDatabase.rescuePending(ctx));assertFalse(File(ctx.filesDir,"active-data.json").exists())}
     @Test @AuditCase("只剩WAL时禁止空库初始化","生成救援计划后删除测试主库，旁文件保留","普通打开拒绝；WAL/SHM仍在且未创建主库")

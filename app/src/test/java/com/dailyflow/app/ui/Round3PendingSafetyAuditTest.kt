@@ -32,7 +32,7 @@ class Round3PendingSafetyAuditTest {
  @get:Rule val compose=createAndroidComposeRule<MainActivity>()
  @get:Rule val name=org.junit.rules.TestName()
  private val app get()=compose.activity.application as DailyFlowApplication
- private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var model:BackupViewModel
+ private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var sync:RestoreSynchronizer;private lateinit var model:BackupViewModel
  private val store=ViewModelStore();private val calls=AtomicInteger();private val queues=AtomicInteger();private val jobs=java.util.Collections.synchronizedSet(mutableSetOf<String>())
  @Volatile private var failSchedule=false
  @Volatile private var failQueue=false
@@ -43,13 +43,13 @@ class Round3PendingSafetyAuditTest {
  private val out get()=File(System.getProperty("user.dir"),"build/round3-audit-evidence/${name.methodName}").apply{mkdirs()}
  private fun wire(){
   val scheduler=object:ReminderScheduler{override fun cancel(alarm:ReminderAlarmEntity){};override fun schedule(alarm:ReminderAlarmEntity,atMillis:Long):String{calls.incrementAndGet();if(failSchedule)throw IOException("synthetic scheduler failure");return "EXACT"}}
-  val notifier=RecordingNotifier();val sync=RestoreSynchronizer(db,syncDir,scheduler,notifier,{},clock,queueWidgets={queues.incrementAndGet();if(gate){entered.countDown();check(release.await(15,TimeUnit.SECONDS))};if(failQueue)throw IOException("synthetic widget retry failure");jobs.add(it)},widgetsNeeded={true})
+  val notifier=RecordingNotifier();sync=RestoreSynchronizer(db,syncDir,scheduler,notifier,{},clock,queueWidgets={queues.incrementAndGet();if(gate){entered.countDown();check(release.await(15,TimeUnit.SECONDS))};if(failQueue)throw IOException("synthetic widget retry failure");jobs.add(it)},widgetsNeeded={true})
   engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
   manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE})
  }
  @Before fun setup(){runBlocking{
   db=DailyFlowDatabase.open(app,"round3-source.db");db.taskDao().insertTask(TaskEntity("a","synthetic audit task","fixture",LocalDate.of(2030,1,1),createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0));wire();engine.reconcile()
-  val uri=android.net.Uri.fromFile(File(app.cacheDir,"round3.dfbackup"));manager.export(uri);val p=manager.preview(uri);assertTrue(manager.restore(p.token,true).synchronizationPending);manager.discardPreview();assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)
+  val uri=android.net.Uri.fromFile(File(app.cacheDir,"round3.dfbackup"));manager.export(uri);val p=manager.preview(uri);db.reminderDao().saveAlarm(sync.create(true));assertFalse(manager.retrySynchronizationResult().completed);manager.discardPreview();assertEquals("RESTORE_PENDING",db.reminderDao().alarm()!!.state)
   db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='edited after commit'")
  }}
  private fun render(){compose.runOnUiThread{model=ViewModelProvider(store,BackupViewModel.Factory(manager))[BackupViewModel::class.java];compose.activity.setContent{val state by model.state.collectAsState();FlowTheme{BackupPanel(state,model,{})}}}}

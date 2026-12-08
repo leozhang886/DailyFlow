@@ -29,10 +29,17 @@ object DamageRescue {
         val file = requestFile(context); requireBackup(file.baseFile.length() <= 64 * 1024 && File(file.baseFile.path + ".bak").length() <= 64 * 1024)
         return JSONObject(file.openRead().use { it.readBytes() }.toString(Charsets.UTF_8)).also { requireBackup(it.getInt("format") == 1) }
     }
+    internal fun blocksSource(context: Context, name: String): Boolean {
+        if(!ActiveDatabase.rescuePending(context))return false
+        return try { val names=readRequest(context).getJSONArray("sourceNames");(0 until names.length()).any{names.getString(it)==name} }
+        catch(_:Exception){true}
+    }
+    internal fun mergePending(context:Context):Boolean = ActiveDatabase.rescuePending(context) &&
+        runCatching{readRequest(context).has("mergeSourceDataSha256")}.getOrDefault(false)
     fun queue(context: Context, archive: File, preview: ImportPreview, replaceFailed: Boolean = false) {
         DatabaseFileLifecycle.acquire(context).use { queueWithLease(context, archive, preview, replaceFailed, it) }
     }
-    internal fun queueWithLease(context: Context, archive: File, preview: ImportPreview, replaceFailed: Boolean, lease: DatabaseLease) {
+    internal fun queueWithLease(context: Context, archive: File, preview: ImportPreview, replaceFailed: Boolean, lease: DatabaseLease, sourceDataSha256:String?=null) {
         DatabaseFileLifecycle.requireHeld(context, lease)
         val directory = root(context)
         if (ActiveDatabase.rescuePending(context)) {
@@ -51,6 +58,7 @@ object DamageRescue {
         val id = uuid(); val incoming = File(directory, "incoming-$id.dfbackup")
         archive.inputStream().use { BackupFormat.copyBounded(it, incoming) }; requireBackup(BackupFormat.sha(incoming) == preview.sha256)
         val request = JSONObject().put("format", 1).put("id", id).put("archive", incoming.name).put("sha256", preview.sha256).put("sourceNames", JSONArray(names))
+        if(sourceDataSha256!=null){requireBackup(sourceDataSha256.matches(Regex("[0-9a-f]{64}")) && names.size==1);request.put("mergeSourceDataSha256",sourceDataSha256)}
         ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
     }
     private fun copyFile(source: File, target: File) {
@@ -58,7 +66,7 @@ object DamageRescue {
         source.inputStream().use { input -> FileOutputStream(target).use { out -> input.copyTo(out, 16 * 1024); out.fd.sync() } }
         requireBackup(source.length() == target.length() && BackupFormat.sha(source) == BackupFormat.sha(target), "原件封存校验失败，已停止")
     }
-    suspend fun perform(context: Context, coldStart: Boolean, progress: (String) -> Unit = {}, freeBytes: () -> Long = { BackupDiskSpace.available(context) }, fault: (String) -> Unit = {}): RescueResult = withContext(Dispatchers.IO) {
+    suspend fun perform(context: Context, coldStart: Boolean, progress: (String) -> Unit = {}, freeBytes: () -> Long = { BackupDiskSpace.available(context) }, clock:java.time.Clock=java.time.Clock.systemDefaultZone(), fault: (String) -> Unit = {}): RescueResult = withContext(Dispatchers.IO) {
         requireBackup(coldStart, "请完全关闭后重新打开应用；当前进程仍持有数据库，不进行原件操作")
         val leases=mutableListOf(DatabaseFileLifecycle.acquire(context))
         try {
@@ -86,6 +94,19 @@ object DamageRescue {
             for (i in 0 until seal.length()) { val entry = seal.getJSONObject(i); val name = entry.getString("name"); requireBackup(name in originals.map { it.name }); requireBackup(BackupFormat.sha(File(sealed, name)) == entry.getString("sha256") && originalHashes[originals.single { it.name == name }.absolutePath] == entry.getString("sha256"), "原件或封存副本发生变化，已停止") }
             val work = File(directory, "work-${uuid()}").apply { requireBackup(mkdirs()) }
             for (i in 0 until seal.length()) { val name = seal.getJSONObject(i).getString("name"); copyFile(File(sealed, name), File(work, name)) }
+            if(request.has("mergeSourceDataSha256")) {
+                requireBackup(names.size==1,"合并恢复原库身份未确认")
+                val name=names.single()
+                requireBackup(File(sealed,name+"-journal").let{!it.exists()||it.length()==0L},"回滚日志状态未确认，原件保留，合并恢复停止")
+                val imageName="dfcheck-${uuid()}.db"
+                val image=context.getDatabasePath(imageName)
+                WalEvidence.materialize(File(sealed,name),File(sealed,name+"-wal").takeIf{it.length()>0},image,freeBytes)
+                val source=DailyFlowDatabase.open(context,imageName)
+                val data=File(work,"verified-source.json")
+                try {BackupSchema.checkDatabase(source.openHelper.readableDatabase);BackupFormat.snapshot(source,data)} finally{source.close()}
+                requireBackup(BackupFormat.sha(data)==request.getString("mergeSourceDataSha256"),"原库与准备快照不一致，未切换；原件、快照和备份均已保留")
+                fault("merge-source-verified")
+            }
             progress("仅在工作副本进行完整性检查、数据页整理与可读记录提取")
             val attempts = names.map { inspectCopy(File(work, it), work) }
             val attemptFile = File(work, "inspection.json"); attemptFile.writeText(JSONArray(attempts.map { it.summary }).toString(), Charsets.UTF_8)
@@ -93,6 +114,7 @@ object DamageRescue {
             val coroutine = currentCoroutineContext()
             val decoded = BackupFormat.unpack(archive, File(work, "verified-backup")) { coroutine.ensureActive() }
             requireBackup(decoded.manifest.counts.filterKeys { it !in setOf("reminder_alarm", "reminder_deliveries") }.values.sum() > 0, "空备份不能替代损坏原库")
+            requireBackup(request.has("mergeSourceDataSha256"),"此旧恢复计划没有当前历史合并校验，不能直接用备份替换原库。封存原件、备份及副本检查资料已保留，请先核验当前数据。")
             progress("正在从已验证备份建立独立新库")
             val newName = if (request.has("activationName")) request.getString("activationName") else "dailyflow-restored-${uuid()}.db"
             requireBackup(ActiveDatabase.validName(newName) && newName != "dailyflow.db")
@@ -100,7 +122,10 @@ object DamageRescue {
                 requireBackup(!context.getDatabasePath(newName).exists()); val restored = DailyFlowDatabase.open(context, newName)
                 try {
                     restored.withTransaction {
-                        BackupFormat.readRows(decoded.data, decoded.manifest) { table, row -> fault("insert:${table.name}"); if (table.name != "reminder_alarm") table.insert(restored.openHelper.writableDatabase, row) }
+                        var importedAlarm:ReminderAlarmEntity?=null
+                        BackupFormat.readRows(decoded.data, decoded.manifest) { table, row -> fault("insert:${table.name}"); if (table.name != "reminder_alarm") table.insert(restored.openHelper.writableDatabase, row)
+                            else importedAlarm=ReminderAlarmEntity(taskId=row[1] as String,date=LocalDate.ofEpochDay(row[2] as Long),dueAt=row[3] as Long,token=row[4] as String,state=row[5] as String,detail=row[6] as String)
+                        }
                         val calendarRevision=restored.openHelper.readableDatabase.query("SELECT COALESCE(MAX(revision),0) FROM calendar_years").use{it.moveToFirst();it.getLong(0)}
                         val revision = RevisionReservations.reserve(context, java.time.Clock.systemUTC(), maxOf(RevisionReservations.maximum(restored.openHelper.readableDatabase),calendarRevision))
                         restored.openHelper.writableDatabase.execSQL("UPDATE calendar_years SET revision=?,pendingSyncRevision=?",arrayOf(revision,revision))
@@ -109,18 +134,28 @@ object DamageRescue {
                             android.util.JsonReader(guards.bufferedReader(Charsets.UTF_8)).use { r -> r.beginArray(); while (r.hasNext()) { r.beginArray(); val task = r.nextString(); val date = r.nextLong(); val time = r.nextLong(); val status = r.nextString(); requireBackup(!r.hasNext()); r.endArray(); requireBackup(status in setOf("CLAIMED", "DELIVERED", "CANCELED")); restored.openHelper.writableDatabase.execSQL("INSERT OR REPLACE INTO reminder_deliveries(taskId,date,deliveredAt,status) VALUES(?,?,?,?)", arrayOf(task, date, time, status)) }; r.endArray() }
                         } }
                         val notifier = AndroidReminderNotifier(context); val scheduler = AndroidReminderScheduler(context)
-                        val sync = RestoreSynchronizer(restored, File(context.filesDir, "backup-sync"), scheduler, notifier, { WidgetUpdates.request(context) })
+                        val sync = RestoreSynchronizer(restored, File(context.filesDir, "backup-sync"), scheduler, notifier, { WidgetUpdates.request(context) },clock)
                         val active = context.getSystemService(NotificationManager::class.java).activeNotifications.mapNotNull { item ->
                             val tag = item.tag ?: return@mapNotNull null
                             if (!tag.startsWith("dailyflow-reminder:")) return@mapNotNull null
                             val value = tag.removePrefix("dailyflow-reminder:"); try { ReminderKey(value.substringBeforeLast(':'), LocalDate.parse(value.substringAfterLast(':'))) } catch (_: Exception) { null }
                         }
-                        val marker = sync.create(true, attempts.firstNotNullOfOrNull { it.alarm }, active); restored.reminderDao().saveAlarm(marker)
+                        val resume=if(request.has("mergeSourceDataSha256"))importedAlarm?.takeIf{alarm ->
+                            val late=clock.millis()-alarm.dueAt
+                            alarm.state in setOf("PLANNED","EXACT","INEXACT","ERROR","NOTIFY_ERROR") && alarm.dueAt<=clock.millis() && late in 0..ReminderEngine.LATE_WINDOW &&
+                                (alarm.taskId==ReminderEngine.MAINTENANCE || restored.reminderDao().snapshot().plan(ReminderKey(alarm.taskId,alarm.date),clock.zone)?.dueAt==alarm.dueAt)
+                        }?.copy(token=UUID.randomUUID().toString(),state="PLANNED",detail="") else null
+                        val marker = sync.create(true, attempts.firstNotNullOfOrNull { it.alarm }, active,resume); restored.reminderDao().saveAlarm(marker)
                         BackupSchema.checkDatabase(restored.openHelper.writableDatabase); fault("before-new-commit")
                     }
                     BackupSchema.checkDatabase(restored.openHelper.readableDatabase)
                     restored.openHelper.readableDatabase.query("SELECT count(*) FROM tasks").use { requireBackup(it.moveToFirst() && it.getLong(0) == decoded.manifest.counts.getValue("tasks")) }
                 } finally { restored.close() }
+                val reopened=DailyFlowDatabase.open(context,newName)
+                try {
+                    BackupSchema.checkDatabase(reopened.openHelper.readableDatabase)
+                    reopened.openHelper.readableDatabase.query("SELECT count(*) FROM tasks").use{requireBackup(it.moveToFirst() && it.getLong(0)==decoded.manifest.counts.getValue("tasks"))}
+                } finally{reopened.close()}
                 val actual = context.getDatabasePath(newName); FileOutputStream(actual, true).use { it.fd.sync() }
                 request.put("activationName", newName).put("activationSha256", BackupFormat.sha(actual)); ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
             } else requireBackup(BackupFormat.sha(context.getDatabasePath(newName)) == request.getString("activationSha256"), "已生成的新库发生变化，已停止切换")
@@ -130,14 +165,17 @@ object DamageRescue {
             val currentFiles=names.flatMap{name->listOf("","-wal","-shm","-journal").map{File(context.getDatabasePath(name).path+it)}.filter{it.isFile}}.map{it.absolutePath}.toSet()
             requireBackup(currentFiles==originalHashes.keys,"原件文件集合发生变化，未切换数据库")
             originalHashes.forEach { (path, hash) -> requireBackup(File(path).isFile && BackupFormat.sha(File(path)) == hash, "原件发生变化，已停止切换") }
-            ActiveDatabase.activate(context, newName); fault("after-activation")
+            val conflictSha=ConflictPreservation.install(context,newName,decoded.conflicts)
+            ActiveDatabase.activate(context, newName,conflictSha)
+            if(request.has("mergeSourceDataSha256"))names.forEach{ActiveDatabase.retire(context,it,newName)}
+            fault("after-activation")
             val receipt = JSONObject().put("format", 1).put("activatedDatabase", newName).put("tasks", decoded.manifest.counts.getValue("tasks")).put("originalFiles", originals.size).put("readableRecords", readable).put("originalHashesUnchanged", true)
             ActiveDatabase.writeAtomic(AtomicFile(File(directory, "completed-$id.json")), receipt.toString().toByteArray(Charsets.UTF_8))
             requestFile(context).delete() // Only the operation marker; all originals, seals, inputs and work copies remain.
             RescueResult(originals.size, readable, decoded.manifest.counts.getValue("tasks"), newName)
         } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (e: Exception) {
             if (BackupDiskSpace.isFull(e)) throw StorageSpaceFailure("空间不足，救援未完成。原件和恢复计划已保留，释放空间后可以重试。")
-            throw BackupFailure("救援未能验证完成，原件与封存资料已保留；未以空库替代")
+            throw BackupFailure("救援未能验证完成，原件与封存资料已保留；未以空库替代").apply{initCause(e)}
         }
         finally { leases.asReversed().forEach{it.close()} }
     }

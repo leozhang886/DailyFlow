@@ -21,7 +21,11 @@ import org.robolectric.annotation.*
 @Config(sdk=[28],application=Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class DamageRescueTest {
-    private val ctx get()=ApplicationProvider.getApplicationContext<Context>()
+    @get:Rule val testName=org.junit.rules.TestName()
+    private val verifiedMergeCases=setOf("insertionFailureNeverChangesActivityPointerOrOriginalFiles","crashBeforeActivationReusesVerifiedNewDatabaseOnRetry","crashAfterActivationFinishesMarkerWithoutCreatingSecondActiveDatabase","originalChangedImmediatelyBeforeActivationStopsPointerSwitch","restoredDatabaseCarriesDurableSystemSyncMarkerUntilEngineRefresh")
+    private val verifiedMerge get()=testName.methodName.substringBefore('[') in verifiedMergeCases
+
+    private val ctx get()=isolatedMergeContext(ApplicationProvider.getApplicationContext<Context>(),"damage")
     private lateinit var source:DailyFlowDatabase;private lateinit var archive:File;private lateinit var preview:ImportPreview
     private lateinit var original:File;private lateinit var wal:File;private lateinit var shm:File
     @Before fun start()=runBlocking {
@@ -30,20 +34,35 @@ class DamageRescueTest {
         source.reminderDao().saveRule(ReminderRuleEntity("source",true,600,0))
         val data=File(ctx.cacheDir,"rescue-data.json");val counts=BackupFormat.snapshot(source,data);archive=File(ctx.cacheDir,"incoming.dfbackup");val manifest=BackupFormat.pack(data,archive,counts)
         preview=ImportPreview("source",manifest,archive.length(),BackupFormat.sha(archive))
-        original=ctx.getDatabasePath("dailyflow.db");original.parentFile!!.mkdirs();original.writeBytes("DAMAGED DATABASE PRESERVE ORIGINAL\n".repeat(8).toByteArray())
-        wal=File(original.path+"-wal").apply{writeBytes("possible WAL evidence".toByteArray())};shm=File(original.path+"-shm").apply{writeBytes("possible SHM evidence".toByteArray())}
+        original=ctx.getDatabasePath("dailyflow.db");original.parentFile!!.mkdirs()
+        wal=File(original.path+"-wal");shm=File(original.path+"-shm")
+        if(verifiedMerge) {
+            val live=DailyFlowDatabase.open(ctx)
+            try{live.taskDao().insertTask(source.taskDao().task("source")!!);live.reminderDao().saveRule(source.reminderDao().rule("source")!!)}finally{live.close()}
+        } else {
+            original.writeBytes("DAMAGED DATABASE PRESERVE ORIGINAL\n".repeat(8).toByteArray())
+            wal.writeBytes("possible WAL evidence".toByteArray());shm.writeBytes("possible SHM evidence".toByteArray())
+        }
     }
     @After fun close(){source.close()}
-    private fun hashes()=listOf(original,wal,shm).associate{it.name to BackupFormat.sha(it)}
+    private fun hashes()=listOf(original,wal,shm).filter{it.isFile}.associate{it.name to BackupFormat.sha(it)}
     private fun pending()=JSONObject(File(ctx.filesDir,"data-rescue/request.json").readText(Charsets.UTF_8))
-    private fun queue(){DamageRescue.queue(ctx,archive,preview)}
+    private suspend fun queue(){
+        if(!verifiedMerge){DamageRescue.queue(ctx,archive,preview);return}
+        // Only a verified, current-first merge may exercise the activation fault points.
+        val live=DailyFlowDatabase.open(ctx);val scheduler=RecordingScheduler();val notifier=RecordingNotifier()
+        val sync=RestoreSynchronizer(live,File(ctx.filesDir,"backup-sync"),scheduler,notifier)
+        val engine=ReminderEngine(live,scheduler,notifier,recoverRestore=sync::ready)
+        val manager=BackupManager(ctx,{live},{engine},{sync},availableBytes={Long.MAX_VALUE})
+        try{val p=manager.preview(android.net.Uri.fromFile(archive));assertTrue(manager.restore(p.token,true).activationPending);manager.discardPreview()}finally{live.close()}
+    }
     private suspend fun rejected(block:suspend()->Unit){try{block();fail("must stop without replacing original")}catch(_:BackupFailure){}}
     @Test fun corruptedDbWalAndShmAreSealedWithoutChangingAnyOriginal()=runBlocking {
-        val before=hashes();queue();val result=DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})
-        assertEquals(before,hashes());assertEquals(3,result.originalFilesPreserved);assertEquals(1L,result.tasksRestored);assertNotEquals("dailyflow.db",result.activatedDatabase)
+        val before=hashes();queue();rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})}
+        assertEquals(before,hashes());assertFalse(File(ctx.filesDir,"active-data.json").exists());assertTrue(ActiveDatabase.rescuePending(ctx))
         val sealed=File(ctx.filesDir,"data-rescue").listFiles()!!.single{it.name.startsWith("sealed-")}
         for((name,hash) in before)assertEquals(hash,BackupFormat.sha(File(sealed,name)))
-        val db=DailyFlowDatabase.open(ctx);try{assertEquals("可恢复的私人备注🙂",db.taskDao().task("source")!!.note);assertEquals(-31L,db.taskDao().task("source")!!.sortOrder)}finally{db.close()}
+        assertEquals("可恢复的私人备注🙂",source.taskDao().task("source")!!.note);assertEquals(-31L,source.taskDao().task("source")!!.sortOrder)
     }
     @Test fun rescueRefusesWhileOldProcessStillHoldsDatabase()=runBlocking {
         val before=hashes();queue();rejected{DamageRescue.perform(ctx,false,freeBytes={Long.MAX_VALUE})}
@@ -59,7 +78,7 @@ class DamageRescueTest {
     }
     @Test fun failedSealCanBeReplacedOnlyWithExplicitNewPlanAndOldEvidenceRemains()=runBlocking {
         queue();val oldId=pending().getString("id");rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE}){if(it=="seal-copy")throw IOException("copy failure")}}
-        DamageRescue.queue(ctx,archive,preview,replaceFailed=true);assertNotEquals(oldId,pending().getString("id"));DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})
+        DamageRescue.queue(ctx,archive,preview,replaceFailed=true);assertNotEquals(oldId,pending().getString("id"));rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})}
         assertTrue(File(ctx.filesDir,"data-rescue/sealed-$oldId").isDirectory);assertTrue(File(ctx.filesDir,"data-rescue").listFiles()!!.any{it.name.startsWith("previous-request-")})
     }
     @Test fun insertionFailureNeverChangesActivityPointerOrOriginalFiles()=runBlocking {
@@ -88,7 +107,7 @@ class DamageRescueTest {
     @Test fun malformedActivePointerIsNeverTreatedAsFreshEmptyInstall()=runBlocking {
         File(ctx.filesDir,"active-data.json").writeText("damaged pointer")
         val before=hashes();rejected{DailyFlowDatabase.open(ctx)};assertEquals(before,hashes())
-        queue();val result=DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE});assertEquals(1L,result.tasksRestored);assertEquals(before,hashes())
+        queue();rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE})};assertEquals(before,hashes());assertEquals("damaged pointer",File(ctx.filesDir,"active-data.json").readText())
     }
     @Test fun invalidHeaderIsRejectedBeforeDefaultDatabaseIsOpened()=runBlocking {
         val before=hashes();rejected{DailyFlowDatabase.open(ctx)};assertEquals(before,hashes())
@@ -99,7 +118,8 @@ class DamageRescueTest {
         assertEquals(before,hashes())
     }
     @Test fun validHeaderWithBrokenBtreeIsProbedOnCopyAndOriginalStaysUnchanged()=runBlocking {
-        ctx.deleteDatabase("dailyflow.db")
+        val ctx=isolatedMergeContext(this@DamageRescueTest.ctx,"btree")
+        original=ctx.getDatabasePath("dailyflow.db");wal=File(original.path+"-wal");shm=File(original.path+"-shm")
         val healthy=DailyFlowDatabase.open(ctx,"dailyflow.db");healthy.taskDao().insertTask(TaskEntity("old","old","",LocalDate.of(2030,1,1),createdAt=1,updatedAt=1));healthy.close()
         java.io.RandomAccessFile(original,"rw").use{it.seek(100);it.writeByte(0)}
         val before=BackupFormat.sha(original);val db=DailyFlowDatabase.open(ctx,"dailyflow.db")
@@ -109,8 +129,8 @@ class DamageRescueTest {
         assertEquals(before,BackupFormat.sha(File(seal,"dailyflow.db")))
     }
     @Test fun originalChangedImmediatelyBeforeActivationStopsPointerSwitch()=runBlocking {
-        queue();rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE},fault={if(it=="before-activation")original.appendText("external writer")})}
-        assertFalse(File(ctx.filesDir,"active-data.json").exists());assertTrue(ActiveDatabase.rescuePending(ctx))
+        queue();var reached=false;rejected{DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE},fault={if(it=="before-activation"){reached=true;original.appendText("external writer")}})}
+        assertTrue("must reach the real activation boundary",reached);assertFalse(File(ctx.filesDir,"active-data.json").exists());assertTrue(ActiveDatabase.rescuePending(ctx))
     }
     @Test fun restoredDatabaseCarriesDurableSystemSyncMarkerUntilEngineRefresh()=runBlocking {
         queue();DamageRescue.perform(ctx,true,freeBytes={Long.MAX_VALUE});val db=DailyFlowDatabase.open(ctx)

@@ -29,7 +29,7 @@ import org.robolectric.annotation.SQLiteMode
 @Config(sdk = [28], application = Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class StorageLifecycleFix2Test {
-    private val context get() = ApplicationProvider.getApplicationContext<Context>()
+    private val context by lazy { isolatedMergeContext(ApplicationProvider.getApplicationContext<Context>(),"storage-life") }
     private val rescue get() = File(context.filesDir, "data-rescue")
     private val lifecycle get() = DatabaseFileLifecycle.root(context)
     private val backup get() = File(context.filesDir, "fixture.dfbackup")
@@ -175,12 +175,17 @@ class StorageLifecycleFix2Test {
         val preview = manager.preview(Uri.fromFile(backup))
         val stage = context.getDatabasePath("dfbackup-stage-${preview.token}.db")
         val metadata = File(lifecycle, "stages/${preview.token}/state.json")
-        fault = { if (it == "before-commit") throw IOException("test rollback at commit boundary") }
+        // Legacy uncertain receipt is an upgrade input, not the new candidate commit.
+        val prepared=BackupManager::class.java.getDeclaredField("prepared").apply{isAccessible=true}.get(manager) as PreparedImport
+        val snapshot=File(manager.directory,"DailyFlow-pre-restore-00000000000000000001-00000000000000000000000000000001.dfbackup")
+        manager.export(Uri.fromFile(snapshot))
+        prepared.files.transition(StagePhase.COMMITTING,"legacy-uncertain",snapshot)
+        fault = { if (it == "before-commit") throw IOException("test rollback at candidate commit boundary") }
         try { manager.restore(preview.token, true); fail("fault was not triggered") } catch (_: BackupFailure) { }
         fault = {}
         manager.discardPreview()
         val hash = BackupFormat.sha(stage)
-        val snapshot = manager.recentSnapshots().single()
+        assertTrue(manager.recentSnapshots().contains(snapshot))
         val snapshotHash = BackupFormat.sha(snapshot)
         repeat(10) { reopen() }
         assertEquals(5, seals().size)

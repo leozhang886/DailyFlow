@@ -129,7 +129,7 @@ internal object StorageInventory {
             if (listOf("", ".bak", ".new").none { DatabaseFileLifecycle.present(File(pointer.path + it)) }) return "dailyflow.db"
             return try {
                 val record = DatabaseFileLifecycle.read(pointer)
-                record.getString("name").takeIf { record.getInt("format") == 1 && ActiveDatabase.validName(it) &&
+                record.getString("name").takeIf { record.getInt("format") in setOf(1,2) && ActiveDatabase.validName(it) &&
                     DatabaseFileLifecycle.regular(context.getDatabasePath(it)) }
             } catch (_: Exception) { null }
         }
@@ -143,6 +143,9 @@ internal object StorageInventory {
             rescue.forEach { describeSeal(it, verified[it]) }
             children(File(context.filesDir, "data-backups")).forEach {
                 add(StorageClass.PROTECTED, "USER_OR_PRE_RESTORE_BACKUP", listOf(it))
+            }
+            for(directory in listOf("backup-conflicts","backup-merge","backup-merge-retired"))children(File(context.filesDir,directory)).forEach {
+                add(StorageClass.PROTECTED,"MERGE_AND_CONFLICT_EVIDENCE",listOf(it))
             }
             val stageNames = StageFileLifecycle.groupNames(context)
             for (name in stageNames.sorted()) {
@@ -160,6 +163,7 @@ internal object StorageInventory {
                 when {
                     ActiveDatabase.validName(name) && name != selected -> add(StorageClass.PROTECTED, "FORMER_OR_UNCONFIRMED_LIVE_DATABASE", files)
                     name.startsWith("dfbackup-stage-") && name !in stageNames -> add(StorageClass.ISOLATED, "LEGACY_STAGE_NAME", files)
+                    name.startsWith("dfbackup-merge-") || name.startsWith("dfbackup-source-check-") || name.startsWith("dfcheck-") -> add(StorageClass.PROTECTED,"MERGE_WORKING_DATABASE",files)
                 }
             }
             children(File(context.cacheDir, "backup-work")).forEach {

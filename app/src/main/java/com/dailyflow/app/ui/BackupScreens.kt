@@ -74,8 +74,8 @@ class BackupViewModel(private val manager:BackupManager):ViewModel() {
     private fun applySynchronization(old:BackupScreenState,current:BackupSynchronizationState):BackupScreenState {
         val outcome=current.outcome
         val message=if(old.message==null || old.message==old.syncOutcome?.message)outcome.message else old.message
-        return old.copy(syncOutcome=outcome,message=message,restoreSyncPending=current.restorePending,syncRecoveryRequired=current.recoveryRequired,
-            result=old.result?.copy(synchronizationPending=!outcome.completed,syncOutcome=outcome))
+        return old.copy(syncOutcome=outcome,message=message,restoreSyncPending=current.restorePending,syncRecoveryRequired=current.recoveryRequired,rescueRequested=old.rescueRequested||current.activationPending,
+            result=old.result?.let{if(it.activationPending)it else it.copy(synchronizationPending=!outcome.completed,syncOutcome=outcome)})
     }
     private fun observeSynchronization(){
         if(syncObserver?.isActive==true)return
@@ -114,8 +114,8 @@ class BackupViewModel(private val manager:BackupManager):ViewModel() {
     fun preview(uri:Uri) = preparePreview("文件完整性与数据关联校验通过，请选择操作方式") { manager.preview(uri,::progress) }
     fun previewInternal(file:File) = preparePreview("内部备份校验通过") { manager.previewInternal(file,::progress) }
     fun export(uri:Uri)=launch {val receipt=manager.export(uri,::progress);mutable.update{it.copy(receipt=receipt,message="备份已写入，目标文件读回校验通过")}}
-    fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据合并已提交。")}} }
-    fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据库已恢复，恢复前快照已验证保留。")}}}
+    fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,rescueRequested=result.activationPending,message="合并候选已验证保存，等待关闭并重新打开应用完成恢复；当前数据库和备份均已保留。")}} }
+    fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,rescueRequested=result.activationPending,message="恢复候选已验证保存，等待关闭并重新打开应用完成恢复；当前数据库和备份均已保留。")}}}
     fun requestRescue(confirmedTwice:Boolean,replaceFailed:Boolean=false){val token=mutable.value.preview?.token?:return;launch {manager.requestRescue(token,confirmedTwice,replaceFailed);mutable.update{it.copy(rescueRequested=true,message="救援计划已保存。关闭并重新打开应用后，先封存原库，再检查工作副本和恢复新库")}}}
     fun retrySync(){if(!mutable.value.syncRecoveryRequired)launch{manager.retrySynchronizationResult()}}
     fun cancel(){if(mutable.value.busy&&mutable.value.cancellable){mutable.update{it.copy(phase="正在取消")};operation?.cancel()}}
@@ -174,15 +174,15 @@ fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,re
             val c=p.manifest.counts
             Text("备份时间：${p.manifest.createdAt}\n原应用版本：${p.manifest.appVersion}\n备份格式：${p.manifest.backupFormatVersion}，数据库：v${p.manifest.databaseSchemaVersion}\n任务：${c["tasks"]}\n完成状态记录：${c["task_day_states"]}\n重复系列：${c["recurrence_rules"]}，规则版本：${c["recurrence_versions"]}\n提醒配置：${c["reminder_rules"]}，单日提醒：${c["reminder_overrides"]}\n校验与兼容性：通过",modifier=Modifier.testTag("backupPreview"))
             Text("已安装年份：${c["calendar_years"]?:0L}，年度版本：${c["calendar_datasets"]?:0L}，完成内容快照：${c["completed_occurrence_snapshots"]?:0L}")
-            if(p.manifest.databaseSchemaVersion==5)NoticeCard("此旧版备份不含年度日历数据。若完整恢复成功，年度列表将为空，未安装年份按未知处理；旧历史仍保留其可读取的内容，无法还原未记录的原始内容。")
+            if(p.manifest.databaseSchemaVersion==5)NoticeCard("此旧版备份不含年度日历数据。恢复时保留当前已安装年度，未导入年份仍按未知处理；旧历史仍保留其可读取的内容，无法还原未记录的原始内容。")
             if(state.unreadable||state.syncRecoveryRequired)NoticeCard("当前数据库或恢复记录无法安全确认，常规恢复已禁用。救援会先封存原数据库及WAL、SHM，只在副本上检查，不用空数据库替代原件。",error=true)
             OutlinedButton(onClick=model::merge,enabled=!state.busy&&!state.unreadable&&!state.rescueRequested&&!rescueMode&&!state.restoreSyncPending&&!state.syncRecoveryRequired,modifier=Modifier.fillMaxWidth().testTag("backupMerge")){Text("合并导入（保留当前数据）")}
             Button(onClick={rescue=state.unreadable||state.syncRecoveryRequired||rescueMode;confirm=1},enabled=!state.busy&&!state.rescueRequested&&(!state.restoreSyncPending||state.syncRecoveryRequired),colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error),modifier=Modifier.fillMaxWidth().testTag("backupRestore")){Text(if(state.unreadable||state.syncRecoveryRequired||rescueMode)"封存原件并救援恢复" else "完整恢复（替换当前数据）")}
             Text("完整恢复会先保存可验证的当前快照。已接受通知的去重信息不会倒退，旧提醒不会因恢复旧备份而盲目重发。")
         }
-        state.result?.let{r->Text("新增 ${r.added}，已存在 ${r.existing}，冲突 ${r.conflicts}，跳过 ${r.skipped}，失败 ${r.failed}\n保留通知去重记录 ${r.safetyLedgerRetained}",modifier=Modifier.testTag("backupImportResult"));r.explanations.take(20).forEach{Text(it)};if(r.synchronizationPending)OutlinedButton(onClick=model::retrySync,enabled=!state.busy&&!state.syncRecoveryRequired){Text("重试提醒与小组件同步")}}
+        state.result?.let{r->Text("新增 ${r.added}，已存在 ${r.existing}，冲突 ${r.conflicts}，跳过 ${r.skipped}，失败 ${r.failed}\n保留通知去重记录 ${r.safetyLedgerRetained}",modifier=Modifier.testTag("backupImportResult"));r.explanations.take(20).forEach{Text(it)};if(r.synchronizationPending&&!r.activationPending)OutlinedButton(onClick=model::retrySync,enabled=!state.busy&&!state.syncRecoveryRequired){Text("重试提醒与小组件同步")}}
         if(state.rescueRequested)Button(onClick={android.os.Process.killProcess(android.os.Process.myPid())},modifier=Modifier.fillMaxWidth().testTag("backupRescueRestart")){Text("关闭应用，重新打开后救援")}
-        HorizontalDivider();SectionTitle("恢复前快照","仅保存在应用内部，最近3份；损坏库封存原件不参与自动清理")
+        HorizontalDivider();SectionTitle("恢复前快照","仅保存在应用内部，已验证快照全部保留；原件和冲突证据不自动清理")
         if(state.snapshots.isEmpty())Text("暂无恢复前快照")
         state.snapshots.forEachIndexed{i,file->OutlinedButton(onClick={model.previewInternal(file)},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth()){Text("查看快照 ${i+1} · ${file.length()} 字节")}}
         if (state.retainedInputs.isNotEmpty()) {
@@ -195,15 +195,15 @@ fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,re
         OutlinedButton(onClick = { storageOpen = true }, modifier = Modifier.fillMaxWidth().testTag("storageOpen")) {
             Text("存储占用与保护记录")
         }
-        SectionTitle("备份说明");Text("任务、规则、单日例外、历史内容快照、分类、年度日历及来源版本、提醒配置与投递状态一并备份；不包含系统句柄和可重建缓存。合并遇到主键或关联冲突会跳过相关记录，不覆盖现有任务。内部快照会随卸载被删除，请使用立即备份保存到应用外。救援未完成时不要卸载或清除应用数据。")
+        SectionTitle("备份说明");Text("任务、规则、单日例外、历史内容快照、分类、年度日历及来源版本、提醒配置与投递状态一并备份；不包含系统句柄和可重建缓存。同一身份内容冲突时，当前版本继续活动，备份原文和双方来源隔离保留并随备份保存，不重复调度。内部快照会随卸载被删除，请使用立即备份保存到应用外。救援未完成时不要卸载或清除应用数据。")
     }}
     if (storageOpen) StorageDetails(model, state.busy) { storageOpen = false }
-    if(confirm>0)AlertDialog(onDismissRequest={confirm=0},title={Text(if(confirm==1)"确认替换范围" else "最后确认")},text={Column{
+    if(confirm>0)AlertDialog(onDismissRequest={confirm=0},title={Text(if(confirm==1)"确认合并恢复范围" else "最后确认")},text={Column{
         if(rescue)Text("将先封存损坏数据库及可能存在的WAL、SHM。修复只在副本进行；从已验证备份建立新库，验证不通过就停止。需要关闭并重新打开应用。")
-        else{Text("将替换任务、备注、分类、规则和提醒设置；若备份缺少当前受保护历史或同日内容冲突，将停止恢复。运行游标重新生成，通知去重信息保守保留。当前任务 ${state.currentCounts?.get("tasks")?:"未知"}，完成状态 ${state.currentCounts?.get("task_day_states")?:"未知"}。")
+        else{Text("将保留当前独有任务和历史，导入备份独有记录。冲突时当前版本继续活动，备份版本隔离保留。新库验证通过后才切换，通知去重信息保守保留。当前任务 ${state.currentCounts?.get("tasks")?:"未知"}，完成状态 ${state.currentCounts?.get("task_day_states")?:"未知"}。")
             Text("恢复前会自动生成并验证当前数据快照，任何一步失败都不会直接清空后留下半恢复数据。")}
         if(confirm==2)Text("请确认所选备份时间和内容正确。此操作不会把备份自动上传。")
-    }},confirmButton={Button(onClick={if(confirm==1)confirm=2 else{confirm=0;if(rescue)model.requestRescue(true,rescueMode) else model.restore(true)}},modifier=Modifier.testTag(if(confirm==1)"backupRestoreNext" else "backupRestoreConfirm")){Text(if(confirm==1)"继续核对" else if(rescue)"保存救援计划" else "确认完整恢复")}},dismissButton={TextButton(onClick={confirm=0}){Text("取消")}})
+    }},confirmButton={Button(onClick={if(confirm==1)confirm=2 else{confirm=0;if(rescue)model.requestRescue(true,rescueMode) else model.restore(true)}},modifier=Modifier.testTag(if(confirm==1)"backupRestoreNext" else "backupRestoreConfirm")){Text(if(confirm==1)"继续核对" else if(rescue)"保存救援计划" else "确认安全合并恢复")}},dismissButton={TextButton(onClick={confirm=0}){Text("取消")}})
 }
 
 

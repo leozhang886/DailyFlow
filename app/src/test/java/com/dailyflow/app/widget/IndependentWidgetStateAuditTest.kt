@@ -33,7 +33,8 @@ import org.robolectric.annotation.*
 @LooperMode(LooperMode.Mode.PAUSED)
 @OptIn(ExperimentalCoroutinesApi::class)
 class IndependentWidgetStateAuditTest {
-    private val app get()=ApplicationProvider.getApplicationContext<DailyFlowApplication>()
+    private var replacement:DailyFlowApplication?=null
+    private val app get()=replacement?:ApplicationProvider.getApplicationContext<DailyFlowApplication>()
     private val today get()=LocalDate.now()
     private val id=object:GlanceId{}
     @get:Rule val testName=org.junit.rules.TestName()
@@ -53,15 +54,23 @@ class IndependentWidgetStateAuditTest {
     @Test fun existingErrorIsReadFromRoomAndActualCallbackPreservesIt()=runBlocking{val t=add();val marker=ReminderAlarmEntity(taskId=t.taskId,date=today,dueAt=System.currentTimeMillis()+3600000,token="independent-error",state="ERROR",detail="synthetic scheduler error");app.database.reminderDao().saveAlarm(marker);assertEquals(WidgetAttention.SYNC_ERROR,state().attention);click(t);assertEquals(marker,app.database.reminderDao().alarm());assertFalse(row(t.taskId)!!.completed);assertEquals(0,app.database.taskDao().dayStateCount())}
     @Test fun tamperedPendingJournalAndOldClickRemainBlockedWithEvidenceIntact()=runBlocking{val t=add();val m=app.reminders.restoreSync.create(true);app.database.reminderDao().saveAlarm(m);val dir=File(app.filesDir,"backup-sync");val journal=File(dir,"sync-${m.token.substringBefore('.')}.json");journal.appendText("independent corruption");val before=BackupFormat.sha(journal);assertEquals(WidgetAttention.RECOVERY_REQUIRED,state().attention);click(t);assertEquals(before,BackupFormat.sha(journal));assertEquals(m,app.database.reminderDao().alarm());assertFalse(row(t.taskId)!!.completed)}
     @Test fun restoreRejectsOldSnapshot()=runBlocking {
-        val t=add();val events=mutableListOf<String>()
-        val event:(String)->Unit={step->events.add(step);record(JSONObject().put("events",org.json.JSONArray(events)).put("filesDir",app.filesDir.absolutePath).put("cacheDir",app.cacheDir.absolutePath).put("stageDatabasePathLength",app.getDatabasePath("dfbackup-stage-"+"0".repeat(32)+".db").absolutePath.length))}
-        val manager=BackupManager(app,{app.database},{app.reminders.engine},{app.reminders.restoreSync},availableBytes={app.filesDir.usableSpace},fault={event("fault:"+it)})
-        val uri=android.net.Uri.fromFile(File(app.cacheDir,"independent.dfbackup"));event("export-start");manager.export(uri){event("export:"+it.stage)};event("export-finished")
-        app.repository.updateContent(t.taskId,today,"SYNTHETIC pending edit","changed",EditScope.SINGLE);event("preview-start");val preview=manager.preview(uri){event("preview:"+it.stage)};event("restore-start");manager.restore(preview.token,true){event("restore:"+it.stage)};event("restore-finished")
-        val restored=row(t.taskId)!!;assertFalse(restored.completed);assertEquals(t.title,restored.title);assertTrue(restored.stateRevision>t.stateRevision)
-        val snapshots=manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)};click(t);assertFalse(row(t.taskId)!!.completed);assertEquals(snapshots,manager.recentSnapshots().associate{it.name to BackupFormat.sha(it)})
-        val shown=state{!it.loading&&it.attention==null&&it.tasks.size==1};assertFalse(shown.tasks.single().completed);assertEquals(restored.stateRevision,shown.tasks.single().stateRevision);event("assertions-passed")
+        replacement=freshMergeApplication(isolatedMergeContext(app,"widget-stale"))
+        val t=add();val source=app.database
+        val manager=BackupManager(app,{app.database},{app.reminders.engine},{app.reminders.restoreSync},availableBytes={Long.MAX_VALUE})
+        val uri=android.net.Uri.fromFile(File(app.cacheDir,"independent.dfbackup"));manager.export(uri)
+        app.repository.updateContent(t.taskId,today,"SYNTHETIC pending edit","changed",EditScope.SINGLE)
+        val preview=manager.preview(uri);val result=manager.restore(preview.token,true)
+        assertTrue(result.activationPending)
+        replacement=restartMergedApplication(app,source,manager,result)
+        val restored=row(t.taskId)!!;assertFalse(restored.completed);assertEquals("SYNTHETIC pending edit",restored.title);assertTrue(restored.stateRevision>t.stateRevision)
+        assertTrue(app.backups.preservedConflicts().any{it.scope=="tasks:${t.taskId}"})
+        val snapshots=app.backups.recentSnapshots().associate{it.name to BackupFormat.sha(it)}
+        click(t);assertFalse(row(t.taskId)!!.completed);assertEquals(snapshots,app.backups.recentSnapshots().associate{it.name to BackupFormat.sha(it)})
+        val shown=state{!it.loading&&it.attention==null&&it.tasks.size==1}
+        assertFalse(shown.tasks.single().completed);assertEquals(restored.stateRevision,shown.tasks.single().stateRevision)
+        record(JSONObject().put("coldActivationVerified",true).put("currentContentRetained",true).put("oldClickRejected",true))
     }
+
     @Test fun nativeSqlAbortFromActualCallbackDoesNotCompleteOrClaimSuccess()=runBlocking{val t=add();app.database.openHelper.writableDatabase.execSQL("CREATE TRIGGER independent_write_failure BEFORE INSERT ON task_day_states BEGIN SELECT RAISE(ABORT,'independent synthetic write failure'); END");click(t);shadowOf(android.os.Looper.getMainLooper()).idle();assertFalse(row(t.taskId)!!.completed);assertEquals(0,app.database.taskDao().dayStateCount());assertTrue(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().orEmpty().contains("未能确认保存"));assertEquals(0,state{!it.loading&&it.attention==null}.completedCount)}
     @Test fun nativeReadFailureBecomesSafetyStateInsteadOfSuccessfulEmptyList()=runBlocking{add();app.database.openHelper.writableDatabase.execSQL("DROP TABLE tasks");val result=state();assertEquals(WidgetAttention.RECOVERY_REQUIRED,result.attention);assertTrue(result.error);assertFalse(result.allCompleted);assertTrue(result.tasks.isEmpty())}
     @Test fun malformedAndSqlStyledIdsCannotModifyAnotherTask()=runBlocking{val a=add("A");val b=add("B");val controller=WidgetController(app.repository);val c=WidgetCommand("' OR 1=1 --",today,false,0,true);val intent=WidgetClickIntents.intent(app,0,c);assertEquals(c,WidgetClickIntents.decode(app,intent)!!.second);assertEquals(WidgetActionResult.MISSING,controller.execute(c));assertFalse(row(a.taskId)!!.completed);assertFalse(row(b.taskId)!!.completed);assertNull(WidgetClickIntents.decode(app,Intent(intent).setData(intent.data!!.buildUpon().fragment("override").build())));assertEquals(0,app.database.taskDao().dayStateCount())}

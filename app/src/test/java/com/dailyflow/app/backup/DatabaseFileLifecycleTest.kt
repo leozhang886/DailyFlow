@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.dailyflow.app.data.DailyFlowDatabase
 import com.dailyflow.app.reminders.*
@@ -28,7 +29,7 @@ import org.robolectric.annotation.SQLiteMode
 @Config(sdk = [28], application = Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class DatabaseFileLifecycleTest {
-    private val context get() = ApplicationProvider.getApplicationContext<Context>()
+    private val context by lazy { isolatedMergeContext(ApplicationProvider.getApplicationContext<Context>(),"file-life") }
     private val name = "dailyflow.db"
     private val clock = Clock.fixed(Instant.parse("2030-03-10T07:00:00Z"), ZoneOffset.UTC)
     private val lifecycle get() = File(context.filesDir, "database-lifecycle")
@@ -65,7 +66,7 @@ class DatabaseFileLifecycleTest {
     private fun manager(injection: (String) -> Unit = {}): BackupManager {
         val scheduler = RecordingScheduler()
         val notifier = RecordingNotifier()
-        val sync = RestoreSynchronizer(db, File(context.filesDir, "fixture-sync"), scheduler, notifier, {}, clock)
+        val sync = RestoreSynchronizer(db, File(context.filesDir, "backup-sync"), scheduler, notifier, {}, clock)
         val engine = ReminderEngine(db, scheduler, notifier, clock, { ZoneOffset.UTC }, recoverRestore = sync::ready)
         return BackupManager(context, { db }, { engine }, { sync }, clock = clock, availableBytes = { Long.MAX_VALUE }, fault = injection)
     }
@@ -206,8 +207,10 @@ class DatabaseFileLifecycleTest {
         val count = manager.merge(preview.token)
         assertEquals(0L, count.failed)
         manager.discardPreview()
-        assertFalse(context.getDatabasePath("dfbackup-stage-${preview.token}.db").exists())
-        assertFalse(stage.exists()) // The original URI was read back and matched the verified bytes.
+        assertTrue(context.getDatabasePath("dfbackup-stage-${preview.token}.db").exists())
+        assertEquals(preview.manifest.dataSha256,BackupFormat.sha(File(stage,"input/data.json")))
+        assertTrue(ActiveDatabase.rescuePending(context)) // A durable pending plan keeps its independent input protected.
+        assertTrue(count.activationPending); assertTrue(count.synchronizationPending)
     }
 
     private suspend fun retainForAlarm(alarmState: String) {
@@ -317,16 +320,33 @@ class DatabaseFileLifecycleTest {
         val stage = stages().single { it.name == preview.token }
         db.openHelper.writableDatabase.execSQL("UPDATE tasks SET title='current live edit' WHERE id='task-3'")
         val before = digest()
-        fault = { if (it == point) throw CancellationException(point) }
-        try {
-            manager.restore(preview.token, true)
-            fail("expected interruption")
-        } catch (_: CancellationException) { } finally { fault = {} }
+        if (committed) {
+            // Upgrade fixture: persist a real legacy COMMITTING receipt, then exercise
+            // production receipt finalization. The new restore path never commits in place.
+            val snapshot=File(manager.directory,"DailyFlow-pre-restore-00000000000000000001-00000000000000000000000000000001.dfbackup")
+            manager.export(Uri.fromFile(snapshot))
+            val prepared=BackupManager::class.java.getDeclaredField("prepared").apply{isAccessible=true}.get(manager) as PreparedImport
+            val sync=RestoreSynchronizer(db,File(context.filesDir,"legacy-sync"),RecordingScheduler(),RecordingNotifier(),{},clock)
+            val journal=sync.create(false)
+            prepared.files.transition(StagePhase.COMMITTING,journal.token,snapshot)
+            db.withTransaction { db.reminderDao().saveAlarm(journal);BackupSchema.checkDatabase(db.openHelper.writableDatabase) }
+            fault = { if (it == point) throw CancellationException(point) }
+            try {
+                BackupManager::class.java.getDeclaredMethod("finishStageCommit",PreparedImport::class.java).apply{isAccessible=true}.invoke(manager,prepared)
+                fail("expected legacy receipt interruption")
+            } catch (e:java.lang.reflect.InvocationTargetException) { assertTrue(e.cause is CancellationException) }
+            finally { fault={} }
+        } else {
+            fault = { if (it == point) throw CancellationException(point) }
+            try { manager.restore(preview.token,true);fail("expected candidate interruption") }
+            catch (_:CancellationException) {} finally {fault={}}
+        }
         assertEquals(phase.name, state(stage).getString("state"))
         val snapshot = manager.recentSnapshots().single()
         val snapshotHash = BackupFormat.sha(snapshot)
-        assertEquals(snapshotHash, state(stage).getString("preRestoreSnapshotSha256"))
-        val expected = if (committed) "fixture 3" else "current live edit"
+        if(committed) assertEquals(snapshotHash, state(stage).getString("preRestoreSnapshotSha256"))
+        else assertEquals("current live edit", db.taskDao().task("task-3")?.title)
+        val expected = "current live edit" // The current original is never overwritten.
         if (committed) assertEquals("RESTORE_PENDING", db.reminderDao().alarm()?.state)
         else assertEquals(before, digest())
         manager.discardPreview()
@@ -338,14 +358,19 @@ class DatabaseFileLifecycleTest {
         assertEquals(120, db.taskDao().taskCount())
         assertEquals(backupHash, BackupFormat.sha(userBackup))
         assertEquals(snapshotHash, BackupFormat.sha(snapshot))
-        assertTrue(path(stage).isFile)
+        if(committed) assertTrue(path(stage).isFile)
+        else {
+            assertFalse(path(stage).exists())
+            assertEquals("DELETED",JSONObject(receipt(stage).readText()).getString("state"))
+            assertTrue(File(context.filesDir,"backup-merge").listFiles().orEmpty().isNotEmpty())
+        }
         integrity()
         record(point, "phase" to phase.name, "liveTaskCount" to 120, "liveDigest" to digest(),
-            "snapshot" to snapshotHash, "pending" to db.reminderDao().alarm()?.state, "isolation" to isolation(stage))
+            "snapshot" to snapshotHash, "pending" to db.reminderDao().alarm()?.state, "isolation" to if(path(stage).exists()) isolation(stage) else JSONObject(receipt(stage).readText()))
     }
 
     @Test fun transactionInterruptionRollsBackAndKeepsSafetySnapshot() = runBlocking {
-        interruptRestore("before-commit", StagePhase.COMMITTING, false)
+        interruptRestore("before-commit", StagePhase.READY, false)
     }
 
     @Test fun crashAfterSqlCommitBeforeMetadataKeepsPendingAndNeverReplacesAgain() = runBlocking {
@@ -384,8 +409,14 @@ class DatabaseFileLifecycleTest {
             assertTrue(withContext(Dispatchers.IO) { entered.await(10, TimeUnit.SECONDS) })
             reject { second.restore(secondToken, true) }
         } finally { finish.countDown() }
-        assertFalse(ongoing.await().synchronizationPending)
+        val pending=ongoing.await();assertTrue(pending.activationPending);assertTrue(pending.synchronizationPending)
         assertEquals(1, manager.recentSnapshots().size)
+        second.discardPreview()
+        manager.discardPreview();db.close()
+        val originals=Round2AuditSupport.hashes(main)
+        DamageRescue.perform(context,true,freeBytes={Long.MAX_VALUE},clock=clock)
+        assertEquals(originals,Round2AuditSupport.hashes(main))
+        db=DailyFlowDatabase.open(context);manager=manager { fault(it) }
         assertEquals(120, db.taskDao().taskCount())
         second.discardPreview()
         manager.discardPreview()
@@ -401,10 +432,24 @@ class DatabaseFileLifecycleTest {
             assertEquals(hash, BackupFormat.sha(path(orphan)))
             assertFalse(receipt(orphan).exists())
         } }
-        assertFalse(manager.restore(preview.token, true).synchronizationPending)
+        val pending=manager.restore(preview.token,true);assertTrue(pending.activationPending);assertTrue(pending.synchronizationPending)
         manager.discardPreview()
-        reopen()
-        assertFalse(path(orphan).exists())
+        db.close()
+        val oldHashes=Round2AuditSupport.hashes(main)
+        DamageRescue.perform(context,true,freeBytes={Long.MAX_VALUE},clock=clock)
+        assertEquals(oldHashes,Round2AuditSupport.hashes(main))
+        db=DailyFlowDatabase.open(context);manager=manager { fault(it) }
+        assertTrue(manager.retrySynchronizationResult().completed)
+        DatabaseFileLifecycle.maintain(context,ActiveDatabase.selectedName(context),db.openHelper.readableDatabase,null)
+        // A retired source's stage is protected; a fresh active stage still cleans normally.
+        assertEquals(hash,BackupFormat.sha(path(orphan)))
+        assertFalse(receipt(orphan).exists())
+        val fresh=manager.preview(Uri.fromFile(userBackup))
+        val freshName="dfbackup-stage-${fresh.token}.db"
+        assertTrue(context.getDatabasePath(freshName).exists())
+        manager.discardPreview()
+        assertFalse(context.getDatabasePath(freshName).exists())
+        assertEquals("DELETED",JSONObject(File(lifecycle,"cleanup/$freshName.json").readText()).getString("state"))
         assertEquals(120, db.taskDao().taskCount())
     }
 

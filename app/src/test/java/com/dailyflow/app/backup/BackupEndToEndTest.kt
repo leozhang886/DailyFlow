@@ -30,13 +30,13 @@ class BackupEndToEndTest {
     private val clock=Clock.fixed(Instant.parse("2030-01-01T07:00:00Z"),ZoneOffset.UTC)
     private fun manager(db:DailyFlowDatabase):BackupManager {
         val scheduler=RecordingScheduler();val notifier=RecordingNotifier()
-        val sync=RestoreSynchronizer(db,File(ctx.filesDir,"sync"),scheduler,notifier,{})
+        val sync=RestoreSynchronizer(db,File(ctx.filesDir,"backup-sync"),scheduler,notifier,{})
         val engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
         return BackupManager(ctx,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE})
     }
     private fun stored(db:DailyFlowDatabase)=BackupSchema.tables.associate { t -> t.name to db.openHelper.readableDatabase.query(t.selectSql).use { c -> buildList { while(c.moveToNext())add(t.read(c)) } } }
     private suspend fun historical(version:Int) {
-        val name="legacy-h-$version.db"
+        val name="dailyflow.db"
         val schema=JSONObject(javaClass.classLoader!!.getResourceAsStream("com.dailyflow.app.data.DailyFlowDatabase/$version.json")!!.bufferedReader().use{it.readText()}).getJSONObject("database")
         ctx.openOrCreateDatabase(name,Context.MODE_PRIVATE,null).use{old->
             val entities=schema.getJSONArray("entities")
@@ -53,13 +53,13 @@ class BackupEndToEndTest {
             if(version>=5){old.execSQL("INSERT INTO reminder_rules VALUES('old',1,600,0)");old.execSQL("INSERT INTO reminder_overrides VALUES('old',?,1,601,0)",arrayOf(day.plusDays(1).toEpochDay()));old.execSQL("INSERT INTO reminder_deliveries VALUES('old',?,15,'DELIVERED')",arrayOf(day.minusDays(1).toEpochDay()))}
             old.version=version
         }
-        val db=DailyFlowDatabase.open(ctx,name);val m=manager(db)
+        var db=DailyFlowDatabase.open(ctx,name);val m=manager(db)
         try {
             val before=stored(db);assertEquals(6,db.openHelper.readableDatabase.version)
             val file=File(ctx.cacheDir,"legacy-$version.dfbackup");val uri=Uri.fromFile(file)
             val receipt=m.export(uri);assertEquals(BackupFormat.sha(file),receipt.sha256)
             val p=m.preview(uri);assertEquals(1L,p.manifest.counts["tasks"])
-            m.restore(p.token,true)
+            completeMergedFixture(ctx,db,m,m.restore(p.token,true),clock,reopened={db=it},finish={manager(db).retrySynchronizationResult()})
             val after=stored(db)
             for(t in BackupSchema.tables.filter{it.name !in setOf("tasks","reminder_alarm","reminder_deliveries")})assertEquals(t.name,before[t.name],after[t.name])
             if(version>=5)assertEquals(listOf("old",day.minusDays(1).toEpochDay(),15L,"CANCELED"),after.getValue("reminder_deliveries").single())
@@ -75,12 +75,12 @@ class BackupEndToEndTest {
     @Test fun populatedRoomV4MigratesExportsAndFullyRestores()=runBlocking{historical(4)}
     @Test fun populatedRoomV5ExportsAndFullyRestores()=runBlocking{historical(5)}
     @Test fun fiveThousandTasksStreamThroughActualDocumentPortAndRestoreExactly()=runBlocking {
-        val db=Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build();val m=manager(db)
+        var db=DailyFlowDatabase.open(ctx);val m=manager(db)
         try {
             db.withTransaction {repeat(5000){i->db.taskDao().insertTask(TaskEntity("task-$i","任务$i","多语言🙂 日本語 العربية\n".repeat(8),day,sortOrder=i.toLong(),createdAt=i.toLong(),updatedAt=i.toLong()))}}
             val file=File(ctx.cacheDir,"large.dfbackup");val uri=Uri.fromFile(file);val start=System.nanoTime();var progress=0L
             val receipt=m.export(uri){progress=maxOf(progress,it.records)};assertEquals(5000L,receipt.records);assertTrue(progress>=5000)
-            val before=stored(db).getValue("tasks");val p=m.preview(uri);m.restore(p.token,true)
+            val before=stored(db).getValue("tasks");val p=m.preview(uri);completeMergedFixture(ctx,db,m,m.restore(p.token,true),clock,reopened={db=it},finish={manager(db).retrySynchronizationResult()})
             val after=stored(db).getValue("tasks");val revisionIndex=BackupSchema.table("tasks").columns.indexOfFirst{it.name=="stateRevision"};assertEquals(before.map{r->r.filterIndexed{i,_->i!=revisionIndex}},after.map{r->r.filterIndexed{i,_->i!=revisionIndex}})
             File(ctx.cacheDir,"bulk-metrics.json").writeText(JSONObject().put("tasks",5000).put("compressedBytes",file.length()).put("elapsedMillis",(System.nanoTime()-start)/1_000_000).toString())
         }finally{m.discardPreview();db.close()}
@@ -100,7 +100,7 @@ class BackupEndToEndTest {
         }finally{db.close()}
     }
     @Test fun cancelledExportDoesNotWriteDocumentOrChangeDatabase()=runBlocking {
-        val db=Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build();val m=manager(db)
+        var db=DailyFlowDatabase.open(ctx);val m=manager(db)
         try{db.taskDao().insertTask(TaskEntity("a","original","",day,createdAt=1,updatedAt=1));val before=stored(db);val file=File(ctx.cacheDir,"cancel.dfbackup")
             try{m.export(Uri.fromFile(file)){if(it.stage=="正在生成一致数据快照")throw CancellationException("synthetic cancellation")};fail("cancel")}catch(_:CancellationException){}
             assertFalse(file.exists());assertEquals(before,stored(db));assertTrue(File(ctx.cacheDir,"backup-work").listFiles().orEmpty().isEmpty())

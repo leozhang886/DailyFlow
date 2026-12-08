@@ -50,7 +50,7 @@ class BackupValidationTest {
     @Test fun missingManifestIsRejected()=runBlocking {rejected(zip(listOf("data.json" to data.toString().toByteArray())))}
     @Test fun missingDataIsRejected()=runBlocking {rejected(zip(listOf("manifest.json" to manifest.toString().toByteArray())))}
     @Test fun missingChecksumsIsRejected()=runBlocking {rejected(zip(listOf("manifest.json" to manifest.toString().toByteArray(),"data.json" to data.toString().toByteArray())))}
-    @Test fun futureBackupVersionIsRejected()=runBlocking {manifest.put("backupFormatVersion",3);rejected(forged(),"格式版本")}
+    @Test fun futureBackupVersionIsRejected()=runBlocking {manifest.put("backupFormatVersion",4);rejected(forged(),"格式版本")}
     @Test fun unsupportedDatabaseVersionIsRejected()=runBlocking {manifest.put("databaseSchemaVersion",7);rejected(forged(),"数据库备份版本")}
     @Test fun versionMustBeJsonIntegerNotString()=runBlocking {manifest.put("backupFormatVersion","1");rejected(forged())}
     @Test fun unknownManifestFieldIsNotIgnored()=runBlocking {manifest.put("unknownCriticalSetting",true);rejected(forged(),"未知关键")}
@@ -85,7 +85,7 @@ class BackupValidationTest {
         for(i in 0 until bytes.size-24)if(bytes[i]==0x50.toByte()&&bytes[i+1]==0x4b.toByte()&&bytes[i+2]==1.toByte()&&bytes[i+3]==2.toByte()){bytes[i+16]=(bytes[i+16].toInt() xor 1).toByte();changed=true;break}
         assertTrue(changed);file.writeBytes(bytes);rejected(file,"CRC")
     }
-    @Test fun oversizedArchiveIsRejectedBeforeParsing()=runBlocking {val file=File(directory,"oversized.dfbackup");RandomAccessFile(file,"rw").use{it.setLength(BackupFormat.MAX_ARCHIVE+1)};rejected(file,"上限")}
+    @Test fun oversizedArchiveIsRejectedBeforeParsing()=runBlocking {val file=File(directory,"oversized.dfbackup");RandomAccessFile(file,"rw").use{it.setLength(BackupFormat.MAX_EXTENDED_ARCHIVE+1)};rejected(file,"上限")}
     @Test fun expandedZipLimitIsEnforcedEvenWithFalseCentralSize()=runBlocking {
         val file=File(directory,"bomb.dfbackup")
         ZipOutputStream(file.outputStream()).use{z->

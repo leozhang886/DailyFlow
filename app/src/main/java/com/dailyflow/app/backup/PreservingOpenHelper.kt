@@ -62,6 +62,8 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
             }
             @Synchronized private fun database(write:Boolean):SupportSQLiteDatabase {
                 requireBackup(!unconfirmedFirstAttempt, DatabaseOpenSafety.MESSAGE)
+                if(configuration.name?.let(ActiveDatabase::validName)==true)requireBackup(!ActiveDatabase.retired(configuration.context,configuration.name!!),"此连接属于恢复前原件，不能重新打开或写入")
+                if(configuration.name?.let(ActiveDatabase::validName)==true && native?.inTransaction()!=true)requireBackup(!DamageRescue.blocksSource(configuration.context,configuration.name!!),"恢复计划已保存，请关闭并重新打开应用完成切换")
                 if(checked && safetyIdentity!=null)requireBackup(!DatabaseOpenSafety.liveBlocked(safetyIdentity),DatabaseOpenSafety.MESSAGE)
                 checkOriginal()
                 val attempt = firstAttempt

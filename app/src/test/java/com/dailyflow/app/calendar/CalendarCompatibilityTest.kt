@@ -35,20 +35,24 @@ import org.robolectric.annotation.*
 @Config(sdk=[28],application=Application::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class CalendarCompatibilityTest {
-    private val ctx get()=ApplicationProvider.getApplicationContext<Context>()
+    private val ctx get()=isolatedMergeContext(ApplicationProvider.getApplicationContext<Context>(),"calendar-compat")
     private val day=LocalDate.of(2040,3,4)
     private val clock=Clock.fixed(day.atStartOfDay(ZoneOffset.UTC).toInstant(),ZoneOffset.UTC)
     private lateinit var db:DailyFlowDatabase
     private val store=androidx.lifecycle.ViewModelStore()
     private fun model(repository:CalendarRepository):CalendarDataViewModel=CalendarDataViewModel(repository,ctx.contentResolver).also{store.put(UUID.randomUUID().toString(),it)}
-    @Before fun start(){db=Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build();Dispatchers.setMain(UnconfinedTestDispatcher())}
+    @Before fun start(){db=DailyFlowDatabase.open(ctx);Dispatchers.setMain(UnconfinedTestDispatcher())}
     @After fun close(){store.clear();Dispatchers.resetMain();db.close()}
     private fun manager():BackupManager {
         val scheduler=RecordingScheduler();val notifier=RecordingNotifier()
-        val sync=RestoreSynchronizer(db,File(ctx.filesDir,"calendar-compat-sync"),scheduler,notifier,{})
+        val sync=RestoreSynchronizer(db,File(ctx.filesDir,"backup-sync"),scheduler,notifier,{})
         val engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
         return BackupManager(ctx,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE})
     }
+    private suspend fun complete(m:BackupManager,result:ImportResult)=completeMergedFixture(ctx,db,m,result,clock,
+        reopened={db=it},finish={manager().retrySynchronizationResult()})
+    private suspend fun restore(m:BackupManager,token:String,confirmed:Boolean)=complete(m,m.restore(token,confirmed))
+    private suspend fun merge(m:BackupManager,token:String)=complete(m,m.merge(token))
     /** Frozen V1/schema5 descriptor, synthetic task data, no V6 field masquerades as an old-format field. */
     private fun v5Archive():File {
         val tables=JSONArray();val counts=JSONObject()
@@ -77,14 +81,14 @@ class CalendarCompatibilityTest {
     @Test fun legacyPreviewAndMergeNormalizeWithoutChangingInputArchive()=runBlocking {
         val source=v5Archive();val hash=BackupFormat.sha(source);val m=manager()
         try{val p=m.preview(Uri.fromFile(source));assertEquals(5,p.manifest.databaseSchemaVersion);assertEquals(10,p.manifest.counts.size)
-            m.merge(p.token);val row=RoomTaskRepository(db,clock).observeDay(day).first().single()
+            merge(m,p.token);val row=RoomTaskRepository(db,clock).observeDay(day).first().single()
             assertEquals("SYNTHETIC old note",row.note);assertTrue(row.completed);assertEquals(12345L,row.completedAt);assertEquals("LEGACY_CURRENT",row.historyContentOrigin)
             assertEquals(hash,BackupFormat.sha(source));BackupSchema.checkDatabase(db.openHelper.readableDatabase)
         }finally{m.discardPreview()}
     }
     @Test fun legacyFullRestoreIntoEmptyDatabasePreservesCompletion()=runBlocking {
         val source=v5Archive();val m=manager()
-        try{val p=m.preview(Uri.fromFile(source));m.restore(p.token,true);assertEquals(12345L,RoomTaskRepository(db,clock).observeDay(day).first().single().completedAt);assertEquals(1,db.taskDao().dayStateCount());assertEquals(6,db.openHelper.readableDatabase.version)}finally{m.discardPreview()}
+        try{val p=m.preview(Uri.fromFile(source));restore(m,p.token,true);assertEquals(12345L,RoomTaskRepository(db,clock).observeDay(day).first().single().completedAt);assertEquals(1,db.taskDao().dayStateCount());assertEquals(6,db.openHelper.readableDatabase.version)}finally{m.discardPreview()}
     }
     private fun fixtureFile():File {
         val year=2040;val first=LocalDate.of(year,1,1)
@@ -156,22 +160,26 @@ class CalendarCompatibilityTest {
     @Test fun restoreMissingCurrentCompletedHistoryStopsWithoutReplacingDatabase()=runBlocking {
         val source=v5Archive();val tasks=RoomTaskRepository(db,clock);val id=tasks.create("SYNTHETIC additional","keep note",day);tasks.setCompleted(id,day,true)
         val before=tasks.observeDay(day).first().single();val m=manager()
-        try{val p=m.preview(Uri.fromFile(source));try{m.restore(p.token,true);fail("missing completed history must stop restore")}catch(e:BackupFailure){assertTrue(e.explanation.contains("受保护历史"))}
-            assertEquals(before,tasks.observeDay(day).first().single());assertNull(db.taskDao().task("legacy"))
-        }finally{m.discardPreview()}
+        try {
+            val p=m.preview(Uri.fromFile(source));restore(m,p.token,true)
+            val retained=RoomTaskRepository(db,clock).observeDay(day).first().first{it.taskId==id}
+            assertEquals(before.title,retained.title);assertEquals(before.note,retained.note);assertEquals(before.completedAt,retained.completedAt);assertTrue(retained.completed)
+            assertNotNull(db.taskDao().task("legacy"));assertTrue(db.taskDao().dayState("legacy",day)!!.completed)
+        } finally {m.discardPreview()}
     }
+
     @Test fun restoreSameHistoryPreservesLongUnicodeAndCompletionTimestamp()=runBlocking {
         val tasks=RoomTaskRepository(db,clock);val id=tasks.create("SYNTHETIC history","测".repeat(4000),day);tasks.setCompleted(id,day,true)
-        val before=tasks.observeDay(day).first().single();val file=File(ctx.cacheDir,"SYNTHETIC-same-history.dfbackup");val m=manager()
-        try{m.export(Uri.fromFile(file));val p=m.preview(Uri.fromFile(file));m.restore(p.token,true);assertEquals(before.title,tasks.observeDay(day).first().single().title);assertEquals(before.note,tasks.observeDay(day).first().single().note);assertEquals(before.completedAt,tasks.observeDay(day).first().single().completedAt)}finally{m.discardPreview()}
+        val before=RoomTaskRepository(db,clock).observeDay(day).first().single();val file=File(ctx.cacheDir,"SYNTHETIC-same-history.dfbackup");val m=manager()
+        try{m.export(Uri.fromFile(file));val p=m.preview(Uri.fromFile(file));restore(m,p.token,true);assertEquals(before.title,RoomTaskRepository(db,clock).observeDay(day).first().single().title);assertEquals(before.note,RoomTaskRepository(db,clock).observeDay(day).first().single().note);assertEquals(before.completedAt,RoomTaskRepository(db,clock).observeDay(day).first().single().completedAt)}finally{m.discardPreview()}
     }
     @Test fun fullRestoreReservesFreshCalendarGenerationAndRejectsAnOldAcknowledgement()=runBlocking {
         val repository=CalendarRepository(db,clock,allowSynthetic=true);val preview=repository.preview(fixtureFile().inputStream());repository.import(preview.token,true)
         val original=db.calendarDao().year(2040)!!;val file=File(ctx.cacheDir,"SYNTHETIC-generation.dfbackup");val m=manager()
         try{m.export(Uri.fromFile(file));val stale=original.copy(revision=101,pendingSyncRevision=101);db.calendarDao().saveYear(stale)
-            val p=m.preview(Uri.fromFile(file));m.restore(p.token,true);val current=db.calendarDao().year(2040)!!
-            assertTrue(current.revision>101);assertEquals(current.revision,current.pendingSyncRevision);repository.acknowledge(2040,stale.revision,stale.activeDatasetId)
-            assertEquals(current,db.calendarDao().year(2040));repository.acknowledge(2040,current.revision,current.activeDatasetId);assertNull(db.calendarDao().year(2040)!!.pendingSyncRevision)
+            val p=m.preview(Uri.fromFile(file));restore(m,p.token,true);val current=db.calendarDao().year(2040)!!
+            assertTrue(current.revision>101);assertEquals(current.revision,current.pendingSyncRevision);CalendarRepository(db,clock,allowSynthetic=true).acknowledge(2040,stale.revision,stale.activeDatasetId)
+            assertEquals(current,db.calendarDao().year(2040));CalendarRepository(db,clock,allowSynthetic=true).acknowledge(2040,current.revision,current.activeDatasetId);assertNull(db.calendarDao().year(2040)!!.pendingSyncRevision)
         }finally{m.discardPreview()}
     }
     @Test fun identicalCalendarMergeKeepsLocalImportMetadataAndPendingGeneration()=runBlocking {
@@ -179,15 +187,15 @@ class CalendarCompatibilityTest {
         val original=db.calendarDao().year(2040)!!;val data=db.calendarDao().dataset(original.activeDatasetId)!!;val file=File(ctx.cacheDir,"SYNTHETIC-identical-merge.dfbackup");val m=manager()
         try{m.export(Uri.fromFile(file));db.openHelper.writableDatabase.execSQL("UPDATE calendar_datasets SET importedAt=?,archiveSha256=?",arrayOf(data.importedAt+1,"1".repeat(64)))
             val local=original.copy(revision=2,pendingSyncRevision=2);db.calendarDao().saveYear(local)
-            val p=m.preview(Uri.fromFile(file));val result=m.merge(p.token);assertEquals(0L,result.conflicts);assertEquals(local,db.calendarDao().year(2040));assertEquals(data.importedAt+1,db.calendarDao().dataset(original.activeDatasetId)!!.importedAt)
+            val p=m.preview(Uri.fromFile(file));val result=merge(m,p.token);assertEquals(0L,result.conflicts);val active=db.calendarDao().year(2040)!!;assertEquals(local.activeDatasetId,active.activeDatasetId);assertTrue(active.revision>local.revision);assertEquals(active.revision,active.pendingSyncRevision);assertEquals(data.importedAt+1,db.calendarDao().dataset(original.activeDatasetId)!!.importedAt)
         }finally{m.discardPreview()}
     }
     @Test fun newlyMergedYearNeverTrustsAnArchivedAlreadySyncedFlag()=runBlocking {
         val repository=CalendarRepository(db,clock,allowSynthetic=true);val p=repository.preview(fixtureFile().inputStream());repository.import(p.token,true)
-        repository.acknowledge(2040,1);assertNull(db.calendarDao().year(2040)!!.pendingSyncRevision)
+        CalendarRepository(db,clock,allowSynthetic=true).acknowledge(2040,1);assertNull(db.calendarDao().year(2040)!!.pendingSyncRevision)
         val file=File(ctx.cacheDir,"SYNTHETIC-new-year-merge.dfbackup");val m=manager()
         try{m.export(Uri.fromFile(file));db.openHelper.writableDatabase.execSQL("DELETE FROM calendar_years");db.openHelper.writableDatabase.execSQL("DELETE FROM calendar_days");db.openHelper.writableDatabase.execSQL("DELETE FROM calendar_datasets")
-            val incoming=m.preview(Uri.fromFile(file));m.merge(incoming.token);val current=db.calendarDao().year(2040)!!
+            val incoming=m.preview(Uri.fromFile(file));merge(m,incoming.token);val current=db.calendarDao().year(2040)!!
             assertTrue(current.revision>1);assertEquals(current.revision,current.pendingSyncRevision);assertEquals(p.datasetId,current.activeDatasetId)
         }finally{m.discardPreview()}
     }

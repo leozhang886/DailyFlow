@@ -31,7 +31,8 @@ import org.robolectric.annotation.*
 @LooperMode(LooperMode.Mode.PAUSED)
 @OptIn(ExperimentalCoroutinesApi::class)
 class WidgetEnhancementRefreshTest {
-    private val app get()=ApplicationProvider.getApplicationContext<DailyFlowApplication>()
+    private var replacement:DailyFlowApplication?=null
+    private val app get()=replacement?:ApplicationProvider.getApplicationContext<DailyFlowApplication>()
     private val day get()=LocalDate.now()
     private var job:Job?=null
     private val frames=Channel<WidgetSnapshot>(Channel.UNLIMITED)
@@ -61,7 +62,23 @@ class WidgetEnhancementRefreshTest {
     @Test fun corruptWalBecomesSafeStateAndKeepsAllOriginalBytes()=runBlocking{val main=app.getDatabasePath("dailyflow.db");Round2AuditSupport.seedWal(app,main);val wal=File(main.path+"-wal");RandomAccessFile(wal,"rw").use{it.seek(24);val b=it.readByte().toInt();it.seek(24);it.writeByte(b xor 1)};val before=Round2AuditSupport.hashes(main);start();assertEquals(WidgetAttention.RECOVERY_REQUIRED,frame().attention);assertEquals(before,Round2AuditSupport.hashes(main));assertTrue(File(app.filesDir,"data-rescue").walkTopDown().any{it.name=="seal-manifest.json"})}
     @Test fun blockedDatabaseCannotBeBypassedByRetainedWidgetCommand()=runBlocking{val id=create();val t=app.repository.observeDay(day).first().single();DatabaseOpenSafety.block(app,"dailyflow.db",null,"HOST_SYNTHETIC_BLOCK");performWidgetCommand(app,WidgetActions.command(WidgetActions.parameters(t)));assertTrue(DatabaseOpenSafety.currentBlocked(app));val markerFiles=File(app.filesDir,"database-safety").listFiles()!!.map{it.name};assertTrue(markerFiles.isNotEmpty());start();assertEquals(WidgetAttention.RECOVERY_REQUIRED,frame().attention)}
     @Test fun largeDataUsesBoundedRowsAndSharedSnapshotHasAllRealCounts()=runBlocking{val repo=RoomTaskRepository(app.database);repeat(1000){repo.create("synthetic-$it","",day)};start();val snapshot=frame{it.tasks.size==1000};assertEquals(0,snapshot.completedCount);assertEquals(3,widgetLayoutPolicy(240f,280f,1f).visibleRows);assertEquals(1000,app.database.taskDao().taskCount())}
-    @Test fun actualBackupRestoreReplacesOldWidgetTasksAndKeepsPreRestoreSnapshot()=runBlocking{val manager=BackupManager(app,{app.database},{app.reminders.engine},{app.reminders.restoreSync},availableBytes={app.filesDir.usableSpace});val original=create("backed-up task");val file=File(app.cacheDir,"widget-roundtrip.dfbackup");val uri=android.net.Uri.fromFile(file);manager.export(uri);app.repository.delete(original,day,EditScope.SERIES);val old=create("will be replaced");start();frame{it.tasks.firstOrNull()?.taskId==old};val preview=manager.preview(uri);val result=manager.restore(preview.token,true);assertEquals(0L,result.failed);val restored=frame{!it.loading&&it.attention==null&&it.tasks.firstOrNull()?.taskId==original};assertEquals("backed-up task",restored.tasks.single().title);assertEquals(1,manager.recentSnapshots().size);assertFalse(restored.tasks.any{it.taskId==old})}
+    @Test fun actualBackupRestoreReplacesOldWidgetTasksAndKeepsPreRestoreSnapshot()=runBlocking {
+        replacement=freshMergeApplication(isolatedMergeContext(app,"widget-restore"))
+        val source=app.database
+        val manager=BackupManager(app,{app.database},{app.reminders.engine},{app.reminders.restoreSync},availableBytes={Long.MAX_VALUE})
+        val original=create("backed-up task");val file=File(app.cacheDir,"widget-roundtrip.dfbackup");val uri=android.net.Uri.fromFile(file)
+        manager.export(uri);app.repository.delete(original,day,EditScope.SERIES);val current=create("current task retained")
+        start();frame{it.tasks.firstOrNull()?.taskId==current}
+        val preview=manager.preview(uri);val result=manager.restore(preview.token,true)
+        assertEquals(0L,result.failed);assertTrue(result.activationPending)
+        job?.cancelAndJoin();while(frames.tryReceive().isSuccess){}
+        replacement=restartMergedApplication(app,source,manager,result)
+        start();val restored=frame{!it.loading&&it.attention==null&&it.tasks.map{t->t.taskId}.toSet()==setOf(original,current)}
+        assertEquals("backed-up task",restored.tasks.single{it.taskId==original}.title)
+        assertEquals("current task retained",restored.tasks.single{it.taskId==current}.title)
+        assertEquals(1,app.backups.recentSnapshots().size);assertEquals(2,restored.tasks.size)
+    }
+
     @Test fun safetyBlockNotifiesAlreadyVisibleWidgetWithoutPolling()=runBlocking{create();start();frame{it.tasks.size==1};DatabaseOpenSafety.block(app,"dailyflow.db",null,"HOST_SYNTHETIC_LIVE_BLOCK");assertEquals(WidgetAttention.RECOVERY_REQUIRED,frame{it.attention!=null}.attention)}
     @Test fun burstOfRefreshRequestsCoalescesIntoOneUnfinishedWork()=runBlocking{bind(501);repeat(100){WidgetUpdates.request(app)};val infos=withContext(Dispatchers.IO){androidx.work.WorkManager.getInstance(app).getWorkInfosForUniqueWork(WidgetUpdates.REFRESH_WORK).get(10,java.util.concurrent.TimeUnit.SECONDS)};assertEquals(1,infos.count{!it.state.isFinished})}
 }

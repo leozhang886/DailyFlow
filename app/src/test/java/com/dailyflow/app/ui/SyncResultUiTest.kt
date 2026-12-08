@@ -28,7 +28,7 @@ class SyncResultUiTest {
     @get:Rule val compose=createAndroidComposeRule<MainActivity>()
     private val app get()=compose.activity.application as DailyFlowApplication
     private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var model:BackupViewModel
-    private lateinit var coordinator:ReminderEngine
+    private lateinit var coordinator:ReminderEngine;private lateinit var restoreSync:RestoreSynchronizer
     private var fail=false;private var queued=false;private val jobs=mutableSetOf<String>()
     private val day=LocalDate.of(2030,1,1);private val clock=Clock.fixed(Instant.parse("2030-01-01T07:00:00Z"),ZoneOffset.UTC)
     @Before fun setup()=runBlocking {
@@ -39,7 +39,7 @@ class SyncResultUiTest {
         val scheduler=object:ReminderScheduler{override fun cancel(alarm:ReminderAlarmEntity){};override fun schedule(alarm:ReminderAlarmEntity,atMillis:Long):String{if(fail)throw IOException("synthetic");return "EXACT"}}
         val notifier=RecordingNotifier();val sync=RestoreSynchronizer(db,File(app.filesDir,"ui-sync"),scheduler,notifier,{},clock,queueWidgets={jobs.add(it)},widgetsNeeded={queued})
         val engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready);engine.reconcile()
-        coordinator=engine
+        coordinator=engine;restoreSync=sync
         manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE});model=BackupViewModel(manager)
         compose.runOnUiThread{compose.activity.setContent{val state by model.state.collectAsState();FlowTheme{BackupPanel(state,model,{})}}}
     }
@@ -57,7 +57,7 @@ class SyncResultUiTest {
         compose.onNodeWithText("系统已接受调度请求；不代表通知已送达").assertExists();assertEquals("EXACT",runBlocking{db.reminderDao().alarm()!!.state})
     }
     @Test fun queuedWorkIsNeverDisplayedAsComplete(){
-        val uri=android.net.Uri.fromFile(File(app.cacheDir,"ui.dfbackup"));runBlocking{manager.export(uri);val p=manager.preview(uri);queued=true;manager.restore(p.token,true)}
+        val uri=android.net.Uri.fromFile(File(app.cacheDir,"ui.dfbackup"));runBlocking{manager.export(uri);val p=manager.preview(uri);queued=true;db.reminderDao().saveAlarm(restoreSync.create(true));assertFalse(manager.retrySynchronizationResult().completed)}
         retry();compose.onNodeWithText("桌面刷新已排队，等待系统执行").assertExists();compose.onNodeWithText("系统同步完成").assertDoesNotExist();compose.onNodeWithTag("backupSyncOutcome").assertTextContains("待处理 1",substring=true)
         assertEquals("RESTORE_PENDING",runBlocking{db.reminderDao().alarm()!!.state});assertEquals(1,jobs.size)
         runBlocking{RestoreSynchronizer.acknowledgeWidgets(File(app.filesDir,"ui-sync"),jobs.single(),true);coordinator.reconcile()}

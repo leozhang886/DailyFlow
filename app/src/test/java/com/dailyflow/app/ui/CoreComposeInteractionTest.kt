@@ -62,6 +62,7 @@ class CoreComposeInteractionTest {
         compose.onNodeWithTag("editTask").performClick()
         compose.onNodeWithText("仅这一天").assertExists()
         compose.onNodeWithTag("confirmEditScope").performClick()
+        compose.waitUntil(10000) { model.interaction.value.page == TaskPage.EDITOR && !model.interaction.value.busy && model.interaction.value.editor != null }
         compose.onNodeWithTag("taskTitle").performTextClearance()
         compose.onNodeWithTag("taskTitle").performTextInput("UI-只改当天")
         compose.onNodeWithTag("saveTask").performClick()
@@ -88,10 +89,10 @@ class CoreComposeInteractionTest {
         create("UI-完成切换")
         compose.onNodeWithText("UI-完成切换").performClick()
         compose.onNodeWithTag("detailCompletion").performClick()
-        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == true }
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == true && model.completionPending.value.isEmpty() }
         compose.onNodeWithText("状态：已完成").assertIsDisplayed()
         compose.onNodeWithTag("detailCompletion").performClick()
-        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == false }
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == false && model.completionPending.value.isEmpty() }
         assertEquals(0, runBlocking { app.database.taskDao().dayStateCount() })
     }
     @Test fun entireSeriesDeleteRequiresExplicitChoice() {

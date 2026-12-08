@@ -297,7 +297,7 @@ class AuditFix3DataSafetyTest {
             assertEquals(raw, hashes(ctx.getDatabasePath(name)))
             at = ""
             val preview = manager.preview(Uri.fromFile(a))
-            at = "insert:tasks"
+            at = "before-commit"
             assertTrue(failure { manager.restore(preview.token, true) }.explanation.contains("空间不足"))
             assertEquals(before.toString(), snapshot(live, "after").toString())
             assertEquals(archiveHash, BackupFormat.sha(a))
@@ -377,7 +377,20 @@ class AuditFix3DataSafetyTest {
                 val staged = input(ctx, preview)
                 val retained = manager.retainedInputs().single()
                 assertEquals(originalSha, BackupFormat.sha(retained))
-                assertEquals(0L, manager.merge(preview.token).failed)
+                // Legacy COMMITTED receipts still need the original ownership gate on upgrade.
+                // New cold merges are covered by MergeRecoverySafetyTest and process recovery.
+                val field=BackupManager::class.java.getDeclaredField("prepared").apply{isAccessible=true}
+                val prepared=field.get(manager) as PreparedImport
+                val scheduler=RecordingScheduler();val notifier=RecordingNotifier()
+                val journal=RestoreSynchronizer(live,File(ctx.filesDir,"legacy-sync"),scheduler,notifier).create(false)
+                prepared.files.transition(StagePhase.COMMITTING,journal.token)
+                live.withTransaction {
+                    for(table in BackupSchema.tables.filter{it.name !in setOf("categories","reminder_alarm")}) {
+                        prepared.stage.openHelper.readableDatabase.query(table.selectSql).use{c->while(c.moveToNext())table.insert(live.openHelper.writableDatabase,table.read(c))}
+                    }
+                    BackupSchema.checkDatabase(live.openHelper.writableDatabase)
+                }
+                prepared.files.transition(StagePhase.COMMITTED)
                 if (!available) {
                     val held = File(evidence, "withheld-synthetic.dfbackup")
                     assertFalse(held.exists())

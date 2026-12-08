@@ -61,11 +61,12 @@ internal class StageFileLifecycle private constructor(
     private fun checkedInput(): BackupManifest {
         val files = input.listFiles() ?: throw BackupFailure("暂存输入缺失")
         requireBackup(input.canonicalFile == File(folder.canonicalFile, "input") &&
-            files.map { it.name }.toSet() == BackupFormat.entryNames && files.all(DatabaseFileLifecycle::regular))
+            (files.map { it.name }.toSet() == BackupFormat.entryNames || files.map { it.name }.toSet() == BackupFormat.extendedEntryNames) && files.all(DatabaseFileLifecycle::regular))
         val current = DatabaseFileLifecycle.inventory(files.toList())
         requireBackup(current.toString() == metadata.getJSONArray("inputFiles").toString())
         val manifest = BackupFormat.readManifest(File(input, "manifest.json"))
         requireBackup(BackupFormat.sha(File(input, "data.json")) == manifest.dataSha256)
+        val conflicts=File(input,"conflicts.zip"); requireBackup((manifest.conflictBundleSha256!=null)==conflicts.exists());if(conflicts.exists()){requireBackup(BackupFormat.sha(conflicts)==manifest.conflictBundleSha256);ConflictPreservation.validate(conflicts)}
         return manifest
     }
 
@@ -159,7 +160,7 @@ internal class StageFileLifecycle private constructor(
             !DatabaseFileLifecycle.regular(retained) || BackupFormat.sha(retained) != digest) return
         if (folder.list()?.toSet() != setOf(input.name,record.name)) return
         checkedInput()
-        for (entry in BackupFormat.entryNames) requireBackup(File(input, entry).delete())
+        for (entry in input.listFiles()!!.map{it.name}) requireBackup(File(input, entry).delete())
         requireBackup(input.delete() && record.delete() && folder.delete() && DatabaseFileLifecycle.absent(folder))
     }
 

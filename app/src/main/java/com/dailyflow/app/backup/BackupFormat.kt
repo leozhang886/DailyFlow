@@ -19,14 +19,16 @@ import java.util.zip.ZipFile
 import java.util.zip.CRC32
 import kotlinx.coroutines.CancellationException
 
-data class BackupManifest(val appVersion: String, val versionCode: Long, val createdAt: String, val counts: Map<String, Long>, val dataSha256: String, val backupFormatVersion: Int = 2, val databaseSchemaVersion: Int = 6) {
+data class BackupManifest(val appVersion: String, val versionCode: Long, val createdAt: String, val counts: Map<String, Long>, val dataSha256: String, val backupFormatVersion: Int = 2, val databaseSchemaVersion: Int = 6, val conflictBundleSha256: String? = null) {
     val total get() = counts.values.sum()
 }
-data class UnpackedBackup(val manifest: BackupManifest, val data: File, val archiveSha256: String)
+data class UnpackedBackup(val manifest: BackupManifest, val data: File, val archiveSha256: String, val conflicts: File? = null)
 
 /** Bounded UTF-8 streaming ZIP; never extracts an archive-provided path. */
 object BackupFormat {
     const val VERSION = 2
+    const val CONFLICT_VERSION = 3
+    const val MAX_EXTENDED_ARCHIVE = 384L * 1024 * 1024
     const val LEGACY_MAX_ARCHIVE = 32L * 1024 * 1024
     const val LEGACY_MAX_DATA = 64L * 1024 * 1024
     const val MAX_ARCHIVE = 80L * 1024 * 1024
@@ -34,13 +36,14 @@ object BackupFormat {
     const val MAX_ROWS = 200_000L
     const val MAX_STRING = 65_536
     val entryNames = setOf("manifest.json", "data.json", "checksums.sha256")
+    val extendedEntryNames = entryNames + "conflicts.zip"
     fun sha(file: File): String = file.inputStream().use { digest(it) }
     fun digest(input: InputStream): String {
         val hash = MessageDigest.getInstance("SHA-256"); val buffer = ByteArray(16 * 1024)
         while (true) { val size = input.read(buffer); if (size < 0) break; hash.update(buffer, 0, size) }
         return hash.digest().joinToString("") { "%02x".format(it) }
     }
-    fun copyBounded(input: InputStream, target: File, limit: Long = MAX_ARCHIVE, checkCancel: () -> Unit = {}): Long {
+    fun copyBounded(input: InputStream, target: File, limit: Long = MAX_EXTENDED_ARCHIVE, checkCancel: () -> Unit = {}): Long {
         var count = 0L
         FileOutputStream(target).use { out ->
             val buffer = ByteArray(16 * 1024)
@@ -68,42 +71,44 @@ object BackupFormat {
         } }
         requireBackup(data.length() <= MAX_DATA, "备份内容超过安全大小上限"); counts
     }
-    fun pack(data: File, target: File, counts: Map<String, Long>, createdAt: Instant = Instant.now(), appVersion: String = BuildConfig.VERSION_NAME, versionCode: Long = BuildConfig.VERSION_CODE.toLong()): BackupManifest {
+    fun pack(data: File, target: File, counts: Map<String, Long>, createdAt: Instant = Instant.now(), appVersion: String = BuildConfig.VERSION_NAME, versionCode: Long = BuildConfig.VERSION_CODE.toLong(), conflicts: File? = null): BackupManifest {
         requireBackup(data.length() <= MAX_DATA); requireBackup(counts.keys == BackupSchema.tables.map { it.name }.toSet())
-        val m = BackupManifest(appVersion, versionCode, createdAt.toString(), counts, sha(data)); val manifest = manifestBytes(m)
+        conflicts?.let(ConflictPreservation::validate)
+        val m = BackupManifest(appVersion, versionCode, createdAt.toString(), counts, sha(data), if(conflicts==null) VERSION else CONFLICT_VERSION, 6, conflicts?.let(::sha)); val manifest = manifestBytes(m)
         val manifestHash = ByteArrayInputStream(manifest).use(::digest)
         ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
             fun entry(name: String, body: (OutputStream) -> Unit) { zip.putNextEntry(ZipEntry(name).apply { time = 0 }); body(zip); zip.closeEntry() }
             entry("manifest.json") { it.write(manifest) }; entry("data.json") { out -> data.inputStream().use { it.copyTo(out, 16 * 1024) } }
-            entry("checksums.sha256") { it.write(("${m.dataSha256}  data.json\n$manifestHash  manifest.json\n").toByteArray(Charsets.UTF_8)) }
+            if(conflicts!=null) entry("conflicts.zip"){out->conflicts.inputStream().use{it.copyTo(out)}}
+            entry("checksums.sha256") { it.write(("${m.dataSha256}  data.json\n$manifestHash  manifest.json\n" + (m.conflictBundleSha256?.let{"$it  conflicts.zip\n"} ?: "")).toByteArray(Charsets.UTF_8)) }
         }
         FileOutputStream(target, true).use { it.fd.sync() }
-        requireBackup(target.length() <= MAX_ARCHIVE, "备份文件超过安全大小上限"); return m
+        requireBackup(target.length() <= if(conflicts==null) MAX_ARCHIVE else MAX_EXTENDED_ARCHIVE, "备份文件超过安全大小上限"); return m
     }
     fun unpack(archive: File, directory: File, checkCancel: () -> Unit = {}): UnpackedBackup = checked {
-        requireBackup(archive.length() in 1..MAX_ARCHIVE, "文件为空或超过安全大小上限"); requireBackup(!directory.exists() && directory.mkdirs())
+        requireBackup(archive.length() in 1..MAX_EXTENDED_ARCHIVE, "文件为空或超过安全大小上限"); requireBackup(!directory.exists() && directory.mkdirs())
         val central = linkedMapOf<String, ZipEntry>()
         ZipFile(archive).use { zip ->
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
-                val entry = entries.nextElement(); requireBackup(!entry.isDirectory && entry.name in entryNames && entry.name !in central && central.size < 3, "备份包含未知、重复或不安全的文件路径")
-                val limit = when (entry.name) { "manifest.json" -> 32_768L; "checksums.sha256" -> 2048L; else -> MAX_DATA }
-                requireBackup(entry.size in 0..limit && entry.compressedSize in 0..MAX_ARCHIVE && entry.crc >= 0, "备份文件大小或CRC信息无效")
+                val entry = entries.nextElement(); requireBackup(!entry.isDirectory && entry.name in extendedEntryNames && entry.name !in central && central.size < 4, "备份包含未知、重复或不安全的文件路径")
+                val limit = when (entry.name) { "manifest.json" -> 32_768L; "checksums.sha256" -> 2048L; "conflicts.zip" -> ConflictPreservation.MAX_BUNDLE; else -> MAX_DATA }
+                requireBackup(entry.size in 0..limit && entry.compressedSize in 0..MAX_EXTENDED_ARCHIVE && entry.crc >= 0, "备份文件大小或CRC信息无效")
                 central[entry.name] = entry
             }
         }
-        requireBackup(central.keys == entryNames, "备份缺少必要文件")
+        requireBackup((central.keys == entryNames || central.keys == extendedEntryNames), "备份缺少必要文件")
         val seen = mutableSetOf<String>(); var expanded = 0L
         ZipInputStream(BufferedInputStream(archive.inputStream())).use { zip ->
             while (true) {
                 checkCancel(); val entry = zip.nextEntry ?: break
-                requireBackup(!entry.isDirectory && entry.name in entryNames && seen.add(entry.name), "备份包含未知、重复或不安全的文件路径")
-                val limit = when (entry.name) { "manifest.json" -> 32_768L; "checksums.sha256" -> 2048L; else -> MAX_DATA }
+                requireBackup(!entry.isDirectory && entry.name in extendedEntryNames && seen.add(entry.name), "备份包含未知、重复或不安全的文件路径")
+                val limit = when (entry.name) { "manifest.json" -> 32_768L; "checksums.sha256" -> 2048L; "conflicts.zip" -> ConflictPreservation.MAX_BUNDLE; else -> MAX_DATA }
                 val length = copyBounded(zip, File(directory, entry.name), limit, checkCancel); expanded += length
-                requireBackup(expanded <= MAX_DATA + 34_816L, "备份展开内容过大"); zip.closeEntry()
+                requireBackup(expanded <= MAX_DATA + ConflictPreservation.MAX_BUNDLE + 34_816L, "备份展开内容过大"); zip.closeEntry()
             }
         }
-        requireBackup(seen == entryNames, "备份缺少必要文件")
+        requireBackup(seen == central.keys, "备份缺少必要文件")
         for ((name, entry) in central) {
             val file = File(directory, name); val crc = CRC32()
             file.inputStream().use { input -> val buffer = ByteArray(16 * 1024); while (true) { checkCancel(); val count = input.read(buffer); if (count < 0) break; crc.update(buffer, 0, count) } }
@@ -115,9 +120,13 @@ object BackupFormat {
             requireBackup(data.length()<=LEGACY_MAX_DATA,"旧版备份内容超过安全上限")
         }
         requireBackup(manifest.dataSha256 == sha(data), "备份数据SHA-256校验失败")
-        val expected = "${manifest.dataSha256}  data.json\n${sha(manifestFile)}  manifest.json\n"
+        val conflicts=File(directory,"conflicts.zip").takeIf{it.exists()}
+        requireBackup((manifest.backupFormatVersion==CONFLICT_VERSION)==(conflicts!=null))
+        if(conflicts!=null) {requireBackup(sha(conflicts)==manifest.conflictBundleSha256);ConflictPreservation.validate(conflicts)}
+        if(manifest.backupFormatVersion!=CONFLICT_VERSION) requireBackup(archive.length()<=MAX_ARCHIVE)
+        val expected = "${manifest.dataSha256}  data.json\n${sha(manifestFile)}  manifest.json\n" + (manifest.conflictBundleSha256?.let{"$it  conflicts.zip\n"} ?: "")
         requireBackup(File(directory, "checksums.sha256").readText(Charsets.UTF_8) == expected, "备份完整性校验失败")
-        UnpackedBackup(manifest, data, sha(archive))
+        UnpackedBackup(manifest, data, sha(archive),conflicts)
     }
     fun readRows(data: File, expected: BackupManifest, checkCancel: () -> Unit = {}, row: (BackupTable, List<Any?>) -> Unit): Map<String, Long> = checked {
         val counts = linkedMapOf<String, Long>(); var total = 0L
@@ -146,12 +155,12 @@ object BackupFormat {
     private fun manifestBytes(m: BackupManifest): ByteArray = StringWriter().also { text -> JsonWriter(text).use { w ->
         w.beginObject().name("backupFormatVersion").value(m.backupFormatVersion.toLong()).name("appVersion").value(m.appVersion).name("versionCode").value(m.versionCode).name("databaseSchemaVersion").value(m.databaseSchemaVersion.toLong()).name("createdAt").value(m.createdAt)
         w.name("description").value("DailyFlow全部用户表的逻辑快照；运行游标恢复时重建，不含系统句柄或缓存")
-        w.name("recordCounts").beginObject(); m.counts.forEach { (name, count) -> w.name(name).value(count) }; w.endObject().name("dataSha256").value(m.dataSha256).endObject()
+        w.name("recordCounts").beginObject(); m.counts.forEach { (name, count) -> w.name(name).value(count) }; w.endObject().name("dataSha256").value(m.dataSha256); if(m.conflictBundleSha256!=null)w.name("conflictBundleSha256").value(m.conflictBundleSha256);w.endObject()
     } }.toString().toByteArray(Charsets.UTF_8)
     internal fun readManifest(file: File): BackupManifest = reader(file).use { r ->
         fun number(): Long { requireBackup(r.peek() == JsonToken.NUMBER); val text = r.nextString(); requireBackup(text.matches(Regex("-?(0|[1-9][0-9]*)"))); return text.toLongOrNull() ?: throw BackupFailure("整数超出支持范围") }
         fun text(): String { requireBackup(r.peek() == JsonToken.STRING); return r.nextString() }
-        val fields = mutableSetOf<String>(); var format = -1; var schema = -1; var app = ""; var code = -1L; var created = ""; var hash = ""; val counts = linkedMapOf<String, Long>()
+        val fields = mutableSetOf<String>(); var format = -1; var schema = -1; var app = ""; var code = -1L; var created = ""; var hash = ""; var conflictHash:String?=null; val counts = linkedMapOf<String, Long>()
         r.beginObject(); while (r.hasNext()) { val key = r.nextName(); requireBackup(fields.add(key), "备份清单字段重复")
             when (key) {
                 "backupFormatVersion" -> { val value = number(); requireBackup(value in 0..Int.MAX_VALUE.toLong()); format = value.toInt() }
@@ -161,15 +170,17 @@ object BackupFormat {
                 "createdAt" -> created = text()
                 "description" -> requireBackup(text().isNotBlank())
                 "dataSha256" -> hash = text()
+                "conflictBundleSha256" -> conflictHash = text()
                 "recordCounts" -> { r.beginObject(); while (r.hasNext()) { val name = r.nextName(); requireBackup(name in BackupSchema.tables.map { it.name } && name !in counts); val count = number(); requireBackup(count in 0..MAX_ROWS); counts[name] = count }; r.endObject() }
                 else -> throw BackupFailure("备份含未知关键字段")
             }
         }; r.endObject(); requireBackup(r.peek() == JsonToken.END_DOCUMENT)
-        requireBackup(fields == setOf("backupFormatVersion", "databaseSchemaVersion", "appVersion", "versionCode", "createdAt", "description", "dataSha256", "recordCounts"))
-        requireBackup(format in setOf(1,VERSION), "不支持此备份格式版本"); requireBackup((format==1 && schema==5) || (format==VERSION && schema==6), "不支持此数据库备份版本")
+        requireBackup(fields == (setOf("backupFormatVersion", "databaseSchemaVersion", "appVersion", "versionCode", "createdAt", "description", "dataSha256", "recordCounts") + if(format==CONFLICT_VERSION)setOf("conflictBundleSha256") else emptySet()))
+        requireBackup(format in setOf(1,VERSION,CONFLICT_VERSION), "不支持此备份格式版本"); requireBackup((format==1 && schema==5) || (format in setOf(VERSION,CONFLICT_VERSION) && schema==6), "不支持此数据库备份版本")
         requireBackup(app.isNotBlank() && app.length <= 100 && code > 0 && hash.matches(Regex("[0-9a-f]{64}")))
         Instant.parse(created); requireBackup(counts.keys == BackupSchema.tablesFor(schema).map { it.name }.toSet() && counts.values.sum() <= MAX_ROWS)
-        BackupManifest(app, code, created, counts, hash, format, schema)
+        requireBackup(conflictHash==null || conflictHash!!.matches(Regex("[0-9a-f]{64}")))
+        BackupManifest(app, code, created, counts, hash, format, schema,conflictHash)
     }
     private fun reader(file: File): JsonReader {
         val decoder = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
