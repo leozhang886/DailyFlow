@@ -1,0 +1,6 @@
+{
+  "node": "C:/Tools/node/node.exe",
+  "javaHome": "C:/Tools/jdk-21",
+  "androidSdk": "C:/Tools/android-sdk",
+  "gradleLauncherJar": "C:/Tools/gradle-8.9/lib/gradle-launcher-8.9.jar"
+}

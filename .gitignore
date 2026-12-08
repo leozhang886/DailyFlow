@@ -1,0 +1,36 @@
+# Local research material and user data
+reference/
+tools/
+.gradle*/
+**/build/
+.idea/
+local.properties
+*.apk
+*.apks
+*.xapk
+*.aab
+*.dex
+*.jar
+*.jks
+*.keystore
+*.db
+*.db-*
+*.sqlite*
+*.hprof
+.env*
+secrets/
+*.partial
+toolchain.local.json
+.library-identity.json
+
+# DailyFlow builds and local test tooling
+.gradle/
+.gradle-user-home/
+.android/
+.kotlin/
+deliverables/
+*.log
+**/.library-identity.json
+
+.build-home/
+!gradle/wrapper/gradle-wrapper.jar
