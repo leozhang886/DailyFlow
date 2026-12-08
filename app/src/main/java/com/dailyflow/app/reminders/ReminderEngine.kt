@@ -23,17 +23,22 @@ interface ReminderNotifier {
 /** One coordinator per app process serializes commits, reconciliation and broadcast delivery. */
 class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: ReminderScheduler,
     private val notifier: ReminderNotifier, private val clock: Clock = Clock.systemDefaultZone(),
-    private val zone: () -> ZoneId = { ZoneId.systemDefault() }, private val repair: (Boolean) -> Unit = {}) {
+    private val zone: () -> ZoneId = { ZoneId.systemDefault() }, private val repair: (Boolean) -> Unit = {},
+    private val recoverRestore: suspend () -> Boolean = { false }, private val accessAllowed: () -> Boolean = { true }) {
     private val mutex = Mutex()
     private val dao get() = db.reminderDao()
+    suspend fun <T> exclusive(block: suspend () -> T): T = withContext(Dispatchers.IO) { mutex.withLock { check(accessAllowed()) { "数据库已进入安全救援流程" }; block() } }
     suspend fun <T> mutate(block: suspend () -> T): T = withContext(Dispatchers.IO) { mutex.withLock {
+        check(accessAllowed()) { "数据库已进入安全救援流程" }
         val result = block()
         safeReconcile()
         result
     } }
-    suspend fun reconcile() = withContext(Dispatchers.IO) { mutex.withLock { safeReconcile() } }
+    suspend fun reconcile() = withContext(Dispatchers.IO) { mutex.withLock { if (accessAllowed()) safeReconcile() } }
     suspend fun fire(taskId: String, date: LocalDate, token: String) = withContext(Dispatchers.IO) { mutex.withLock {
+        if (!accessAllowed()) return@withLock
         val current = dao.alarm() ?: return@withLock
+        if (current.state == "RESTORE_PENDING") { safeReconcile(); return@withLock }
         if (current.taskId != taskId || current.date != date || current.token != token) return@withLock
         if (current.dueAt > clock.millis()) { safeReconcile(); return@withLock }
         try {
@@ -44,12 +49,17 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
     }
     private suspend fun safeReconcile() {
         try {
-            val current = dao.alarm()
+            var current = dao.alarm()
+            if (current?.state == "RESTORE_PENDING") {
+                val completed = try { recoverRestore() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { false }
+                if (!completed) { runCatching { repair(true) }; return }
+                current = dao.alarm()
+            }
             if (current?.state in setOf("NOTIFY_ERROR", "ERROR") && current != null && current.dueAt <= clock.millis() && clock.millis() - current.dueAt <= LATE_WINDOW) dispatch(current)
             else reconcileLocked()
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
-            dao.alarm()?.let { persistFailure(it, "ERROR", "系统调度失败，将自动重试") }
+            dao.alarm()?.let { if (it.state == "RESTORE_PENDING") runCatching { repair(true) } else persistFailure(it, "ERROR", "系统调度失败，将自动重试") }
         }
     }
     private suspend fun snapshot() = db.withTransaction { dao.snapshot() }
@@ -77,7 +87,7 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
         // broadcast remains valid; re-arm it instead of replacing it with a future cursor.
         if (preservePending && old != null && old.state in setOf("PLANNED", "EXACT", "INEXACT") &&
             old.dueAt <= now.toEpochMilli() && now.toEpochMilli() - old.dueAt <= LATE_WINDOW &&
-            (old.taskId == MAINTENANCE || state.candidates(now, zoneId, old.date).any { it.dueAt >= old.dueAt && it.dueAt <= now.toEpochMilli() }) &&
+            (old.taskId == MAINTENANCE || state.hasDue(now, zoneId, old.date, old.dueAt)) &&
             notifier.allowed()) {
             try {
                 val mode = scheduler.schedule(old, (clock.millis() + 60_000).coerceAtMost(old.dueAt + LATE_WINDOW))
@@ -112,7 +122,7 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
         var failed: ReminderPlan? = null
         run {
             val from = cursor.date.coerceAtLeast(now.atZone(zone()).toLocalDate().minusDays(1))
-            val due = state.candidates(now, zone(), from).filter { it.dueAt >= cursor.dueAt && it.dueAt <= now.toEpochMilli() }
+            val due = state.due(now, zone(), from, cursor.dueAt)
             for (plan in due) {
                 // Room and NotificationManager cannot commit atomically. Claim first to avoid duplicate alerts after process death.
                 dao.saveDelivery(ReminderDeliveryEntity(plan.key.taskId, plan.key.date, clock.millis(), "CLAIMED"))

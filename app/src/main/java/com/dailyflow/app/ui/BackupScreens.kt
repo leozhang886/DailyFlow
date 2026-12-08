@@ -1,0 +1,122 @@
+package com.dailyflow.app.ui
+
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dailyflow.app.DailyFlowApplication
+import com.dailyflow.app.backup.*
+import java.io.File
+import java.time.LocalDate
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+internal val LocalOpenDataSettings = staticCompositionLocalOf<() -> Unit> { {} }
+data class BackupScreenState(val busy:Boolean=false,val phase:String="",val records:Long=0,val cancellable:Boolean=true,
+    val preview:ImportPreview?=null,val currentCounts:Map<String,Long>?=null,val unreadable:Boolean=false,
+    val receipt:BackupReceipt?=null,val result:ImportResult?=null,val error:String?=null,val message:String?=null,
+    val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false)
+
+class BackupViewModel(private val manager:BackupManager):ViewModel() {
+    private val mutable=MutableStateFlow(BackupScreenState());val state:StateFlow<BackupScreenState> = mutable.asStateFlow()
+    private var operation:Job?=null
+    init { refreshRecent() }
+    private fun refreshRecent(){viewModelScope.launch{val files=withContext(Dispatchers.IO){manager.recentSnapshots()};mutable.update{it.copy(snapshots=files)}}}
+    private fun progress(p:BackupProgress){mutable.update{it.copy(phase=p.stage,records=p.records,cancellable=p.cancellable)}}
+    private fun launch(block:suspend()->Unit){
+        val old=mutable.value;if(old.busy||!mutable.compareAndSet(old,old.copy(busy=true,error=null,message=null,receipt=null,result=null,phase="正在准备",cancellable=true)))return
+        operation=viewModelScope.launch{
+            try{block()}catch(_:CancellationException){mutable.update{it.copy(message="操作已取消；如果数据已提交，后续启动会继续核对系统同步")}}
+            catch(e:BackupFailure){mutable.update{it.copy(error=e.explanation)}}catch(_:Exception){mutable.update{it.copy(error="操作未能确认完成，请保留原文件并重试")}}
+            finally{mutable.update{it.copy(busy=false,cancellable=true)};refreshRecent()}
+        }
+    }
+    fun preview(uri:Uri){if(mutable.value.busy)return;mutable.update{it.copy(preview=null,currentCounts=null,unreadable=false)};launch { val p=manager.preview(uri,::progress); val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="文件完整性与数据关联校验通过，请选择操作方式")}}}
+    fun previewInternal(file:File)=launch {val p=manager.previewInternal(file,::progress);val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="内部快照校验通过")}}
+    fun export(uri:Uri)=launch {val receipt=manager.export(uri,::progress);mutable.update{it.copy(receipt=receipt,message="备份已写入，目标文件读回校验通过")}}
+    fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,message=if(result.synchronizationPending)"数据已提交，提醒或小组件同步待重试" else "合并完成，现有冲突数据未被覆盖")}} }
+    fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,message=if(result.synchronizationPending)"数据已恢复，系统同步待重试" else "完整恢复完成，恢复前快照已验证并保留")}}}
+    fun requestRescue(confirmedTwice:Boolean,replaceFailed:Boolean=false){val token=mutable.value.preview?.token?:return;launch {manager.requestRescue(token,confirmedTwice,replaceFailed);mutable.update{it.copy(rescueRequested=true,message="救援计划已保存。关闭并重新打开应用后，先封存原库，再检查工作副本和恢复新库")}}}
+    fun retrySync()=launch{val ready=manager.retrySynchronization();mutable.update{it.copy(message=if(ready)"系统同步完成" else "同步仍未完成，数据和恢复记录均已保留")}}
+    fun cancel(){if(mutable.value.busy&&mutable.value.cancellable){mutable.update{it.copy(phase="正在取消")};operation?.cancel()}}
+    class Factory(private val manager:BackupManager):ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST") override fun <T:ViewModel> create(modelClass:Class<T>):T=BackupViewModel(manager) as T
+    }
+}
+
+@Composable
+internal fun BackupSettingsHost(app:DailyFlowApplication?,content: @Composable () -> Unit){
+    var open by rememberSaveable{mutableStateOf(false)}
+    CompositionLocalProvider(LocalOpenDataSettings provides {open=true}){content()}
+    if(open&&app!=null){
+        val model:BackupViewModel=viewModel(factory=BackupViewModel.Factory(app.backups));val state by model.state.collectAsState()
+        var page by rememberSaveable{mutableIntStateOf(0)}
+        val back:()->Unit={if(!state.busy){if(page>0)page-- else open=false}}
+        Dialog(onDismissRequest=back,properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)){
+            BackHandler {back()}
+            Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.background){
+                if(page==2)BackupPanel(state,model,back) else PageFrame {Column(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
+                    TextButton(onClick=back){Text("返回")};Text(if(page==0)"设置" else "数据管理",style=MaterialTheme.typography.headlineSmall)
+                    NoticeCard("任务与备份只在本地处理。备份包含个人内容，请妥善保存。")
+                    Button(onClick={page++},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag(if(page==0)"openDataManagement" else "openBackupRestore")){Text(if(page==0)"数据管理" else "数据备份与恢复")}
+                }}
+            }
+        }
+    }
+}
+
+@Composable
+fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,rescueMode:Boolean=false){
+    val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->uri?.let(model::export)}
+    val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->uri?.let(model::preview)}
+    var confirm by rememberSaveable{mutableIntStateOf(0)};var rescue by rememberSaveable{mutableStateOf(false)}
+    PageFrame{Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        TextButton(onClick=onBack,enabled=!state.busy){Text("返回")};Text("数据备份与恢复",style=MaterialTheme.typography.headlineSmall)
+        NoticeCard("备份文件包含任务、备注和历史，未加密。请选择可信的保存位置，不要随意分享；应用不会自动上传。")
+        Button(onClick={export.launch("DailyFlow-0.7.0-${LocalDate.now()}.dfbackup")},enabled=!state.busy&&!state.rescueRequested&&!rescueMode,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupExport")){Text("立即备份")}
+        OutlinedButton(onClick={pick.launch(arrayOf("application/octet-stream","application/zip","application/vnd.dailyflow.backup"))},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupPick")){Text("从文件导入")}
+        if(state.busy){LinearProgressIndicator(Modifier.fillMaxWidth());Text(state.phase,modifier=Modifier.testTag("backupProgress"));if(state.records>0)Text("已处理 ${state.records} 条记录");if(state.cancellable)TextButton(onClick=model::cancel){Text("取消操作")}}
+        state.error?.let{NoticeCard(it,error=true)};state.message?.let{NoticeCard(it)}
+        state.receipt?.let{r->Text("文件大小：${r.bytes} 字节\n备份时间：${r.createdAt}\n数据记录：${r.records}\n完整性校验：通过",modifier=Modifier.testTag("backupReceipt"))}
+        state.preview?.let{p->
+            HorizontalDivider();SectionTitle("导入前预览")
+            val c=p.manifest.counts
+            Text("备份时间：${p.manifest.createdAt}\n原应用版本：${p.manifest.appVersion}\n备份格式：${p.manifest.backupFormatVersion}，数据库：v${p.manifest.databaseSchemaVersion}\n任务：${c["tasks"]}\n完成状态记录：${c["task_day_states"]}\n重复系列：${c["recurrence_rules"]}，规则版本：${c["recurrence_versions"]}\n提醒配置：${c["reminder_rules"]}，单日提醒：${c["reminder_overrides"]}\n校验与兼容性：通过",modifier=Modifier.testTag("backupPreview"))
+            if(state.unreadable)NoticeCard("当前数据库无法读取，常规恢复已禁用。救援会先封存原数据库及WAL、SHM，只在副本上检查，不用空数据库替代原件。",error=true)
+            OutlinedButton(onClick=model::merge,enabled=!state.busy&&!state.unreadable&&!state.rescueRequested&&!rescueMode,modifier=Modifier.fillMaxWidth().testTag("backupMerge")){Text("合并导入（保留当前数据）")}
+            Button(onClick={rescue=state.unreadable||rescueMode;confirm=1},enabled=!state.busy&&!state.rescueRequested,colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error),modifier=Modifier.fillMaxWidth().testTag("backupRestore")){Text(if(state.unreadable||rescueMode)"封存原件并救援恢复" else "完整恢复（替换当前数据）")}
+            Text("完整恢复会先保存可验证的当前快照。已接受通知的去重信息不会倒退，旧提醒不会因恢复旧备份而盲目重发。")
+        }
+        state.result?.let{r->Text("新增 ${r.added}，已存在 ${r.existing}，冲突 ${r.conflicts}，跳过 ${r.skipped}，失败 ${r.failed}\n保留通知去重记录 ${r.safetyLedgerRetained}",modifier=Modifier.testTag("backupImportResult"));r.explanations.take(20).forEach{Text(it)};if(r.synchronizationPending)OutlinedButton(onClick=model::retrySync,enabled=!state.busy){Text("重试提醒与小组件同步")}}
+        if(state.rescueRequested)Button(onClick={android.os.Process.killProcess(android.os.Process.myPid())},modifier=Modifier.fillMaxWidth().testTag("backupRescueRestart")){Text("关闭应用，重新打开后救援")}
+        HorizontalDivider();SectionTitle("恢复前快照","仅保存在应用内部，最近3份；损坏库封存原件不参与自动清理")
+        if(state.snapshots.isEmpty())Text("暂无恢复前快照")
+        state.snapshots.forEachIndexed{i,file->OutlinedButton(onClick={model.previewInternal(file)},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth()){Text("查看快照 ${i+1} · ${file.length()} 字节")}}
+        SectionTitle("备份说明");Text("任务、规则、单日例外、历史、分类、提醒配置与投递状态一并备份；不包含系统句柄和可重建缓存。合并遇到主键或关联冲突会跳过相关记录，不覆盖现有任务。内部快照会随卸载被删除，请使用立即备份保存到应用外。救援未完成时不要卸载或清除应用数据。")
+    }}
+    if(confirm>0)AlertDialog(onDismissRequest={confirm=0},title={Text(if(confirm==1)"确认替换范围" else "最后确认")},text={Column{
+        if(rescue)Text("将先封存损坏数据库及可能存在的WAL、SHM。修复只在副本进行；从已验证备份建立新库，验证不通过就停止。需要关闭并重新打开应用。")
+        else{Text("将替换任务、备注、完成历史、分类、规则和提醒设置；运行游标重新生成，通知去重信息保守保留。当前任务 ${state.currentCounts?.get("tasks")?:"未知"}，完成状态 ${state.currentCounts?.get("task_day_states")?:"未知"}。")
+            Text("恢复前会自动生成并验证当前数据快照，任何一步失败都不会直接清空后留下半恢复数据。")}
+        if(confirm==2)Text("请确认所选备份时间和内容正确。此操作不会把备份自动上传。")
+    }},confirmButton={Button(onClick={if(confirm==1)confirm=2 else{confirm=0;if(rescue)model.requestRescue(true,rescueMode) else model.restore(true)}},modifier=Modifier.testTag(if(confirm==1)"backupRestoreNext" else "backupRestoreConfirm")){Text(if(confirm==1)"继续核对" else if(rescue)"保存救援计划" else "确认完整恢复")}},dismissButton={TextButton(onClick={confirm=0}){Text("取消")}})
+}

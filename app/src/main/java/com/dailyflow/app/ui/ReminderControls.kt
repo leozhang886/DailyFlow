@@ -56,7 +56,7 @@ fun DailyFlowApp(model: DailyViewModel, planner: PlanningViewModel) {
     LaunchedEffect(Unit) { while(isActive) { delay(60_000);now=Instant.now() } }
     val message=alarm?.detail.orEmpty()
     CompositionLocalProvider(LocalReminderEnvironment provides ReminderUiEnvironment(now,ZoneId.systemDefault(),notifications,exact,message,recheck)) {
-        DailyFlowContent(model,planner)
+        BackupSettingsHost(app) { DailyFlowContent(model,planner) }
     }
 }
 
