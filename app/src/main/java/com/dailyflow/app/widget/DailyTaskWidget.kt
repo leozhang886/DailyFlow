@@ -141,13 +141,26 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
     val footerSize = compactFooter?.let { (label, open) ->
         maxOf(reservedFooter, measure.heightDp(maxOf(label.heightPx, open.heightPx)))
     } ?: reservedFooter
+    // When the date moves to the footer, keep refresh beside the status if both fit.
+    val compactSummary = if (showHeader) null else {
+        val width = measure.px(size.width.value) - 2 * measure.px(horizontalPadding.value) - measure.px(48f)
+        val labels = if (hasTasks && pending == 0)
+            listOf(summary.text, state.completedCount.toString() + "/" + state.tasks.size).distinct()
+        else listOf(summary.text)
+        if (width <= 0) null else labels.asSequence()
+            .map { measure.measure(it, 13f, width, summary.lines) }
+            .firstOrNull {
+                it.complete && maxOf(it.heightPx, measure.px(48f)) + measure.px(footerSize) + viewport <= measure.px(size.height.value)
+            }
+    }
+    val summaryHeight = compactSummary?.let { maxOf(it.heightPx, measure.px(48f)) } ?: summary.heightPx
     // A two-line date may need the space otherwise used for decorative margins.
-    val verticalPadding = if (footerSize > reservedFooter || !showHeader && hasTasks) {
-        val occupied = measure.heightDp(summary.heightPx + measure.px(footerSize) + viewport)
+    val verticalPadding = if (footerSize > reservedFooter || !showHeader && (hasTasks || compactSummary != null)) {
+        val occupied = measure.heightDp(summaryHeight + measure.px(footerSize) + viewport)
         floor((size.height.value - occupied) / 2f).coerceIn(0f, normalPadding)
     } else normalPadding
     val afterText = measure.px(size.height.value) - 2 * measure.px(verticalPadding) -
-        measure.px(footerSize) - summary.heightPx - if (showHeader) headerHeight else 0
+        measure.px(footerSize) - summaryHeight - if (showHeader) headerHeight else 0
     val sectionGap = if (afterText >= measure.px(4f)) 4.dp else 0.dp
     val afterSummary = afterText - measure.px(sectionGap.value)
     val showProgress = healthy && progressHeight + viewport <= afterSummary
@@ -189,11 +202,17 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
                     }
                 }
             }
-            Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()), contentAlignment = Alignment.Center) {
-                Image(provider=ImageProvider(R.drawable.ic_widget_refresh),contentDescription="刷新今日任务",modifier=GlanceModifier.size(24.dp),colorFilter=ColorFilter.tint(accent))
-            }
+            WidgetRefreshButton()
         }
-        Text(summary.text, maxLines = summary.lines, style = TextStyle(color = muted, fontSize = 13.sp))
+        if (compactSummary != null) {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(compactSummary.text, modifier = GlanceModifier.defaultWeight(),
+                    maxLines = compactSummary.lines, style = TextStyle(color = muted, fontSize = 13.sp))
+                WidgetRefreshButton()
+            }
+        } else {
+            Text(summary.text, maxLines = summary.lines, style = TextStyle(color = muted, fontSize = 13.sp))
+        }
         if (showProgress) {
             Spacer(GlanceModifier.height(2.dp))
             LinearProgressIndicator(progress = state.progress, modifier = GlanceModifier.fillMaxWidth().height(4.dp), color = accent, backgroundColor = muted)
@@ -229,6 +248,15 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
                     style = TextStyle(color = accent, fontSize = 12.sp), maxLines = openLabel.lines)
             }
         }
+    }
+}
+
+@Composable
+private fun WidgetRefreshButton() {
+    Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()),
+        contentAlignment = Alignment.Center) {
+        Image(provider = ImageProvider(R.drawable.ic_widget_refresh), contentDescription = "刷新今日任务",
+            modifier = GlanceModifier.size(24.dp), colorFilter = ColorFilter.tint(accent))
     }
 }
 
