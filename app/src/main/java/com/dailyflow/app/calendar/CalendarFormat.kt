@@ -13,11 +13,24 @@ import java.time.DayOfWeek
 class CalendarFailure(message:String):Exception(message)
 internal fun calendarRequire(value:Boolean,message:String="年度日历文件无效，原数据未改变") { if(!value)throw CalendarFailure(message) }
 data class CalendarSource(val title:String,val issuer:String,val documentNumber:String,val url:String,val publishedOn:String,val referenceSha256:String)
-data class CalendarFileDay(val date:LocalDate,val type:CalendarDayType,val holidayName:String?,val evidenceRef:String?)
-data class AnnualCalendar(val year:Int,val dataVersion:String,val sourceRefs:List<CalendarSource>,val days:List<CalendarFileDay>,val synthetic:Boolean=false) {
+data class CalendarFileDay(val date:LocalDate,val type:CalendarDayType,val holidayName:String?,val evidenceRef:String?,
+    val statutoryHoliday: Boolean? = null)
+data class CalendarHolidayPeriod(
+    val periodId: String, val title: String, val startDate: LocalDate, val endDate: LocalDate, val evidenceRef: String,
+) {
+    operator fun contains(date: LocalDate): Boolean = date in startDate..endDate
+}
+data class AnnualCalendar(val year:Int,val dataVersion:String,val sourceRefs:List<CalendarSource>,val days:List<CalendarFileDay>,
+    val synthetic:Boolean=false, val formatVersion: Int = 1, val periods: List<CalendarHolidayPeriod>? = null) {
     val region:String get()="CN-MAINLAND"
 }
-data class VerifiedCalendar(val value:AnnualCalendar,val datasetId:String,val archiveSha256:String)
+class VerifiedCalendar internal constructor(value: AnnualCalendar, val datasetId: String, val archiveSha256: String) {
+    val value: AnnualCalendar = value.copy(
+        sourceRefs = java.util.Collections.unmodifiableList(ArrayList(value.sourceRefs)),
+        days = java.util.Collections.unmodifiableList(ArrayList(value.days)),
+        periods = value.periods?.let { java.util.Collections.unmodifiableList(ArrayList(it)) },
+    )
+}
 
 /** No URL is fetched. Hashes prove byte/content integrity, not the official publisher's signature. */
 object CalendarFormat {
@@ -31,22 +44,38 @@ object CalendarFormat {
     }
     fun sourcesJson(sources:List<CalendarSource>):String=StringWriter().also{out->JsonWriter(out).use{it.sources(sources)}}.toString()
     private fun payload(value:AnnualCalendar,checksum:String?=null):ByteArray=StringWriter().also{out->JsonWriter(out).use{w->
-        w.beginObject().name("formatVersion").value(1L).name("region").value(value.region).name("year").value(value.year.toLong())
+        w.beginObject().name("formatVersion").value(value.formatVersion.toLong()).name("region").value(value.region).name("year").value(value.year.toLong())
             .name("dataVersion").value(value.dataVersion).name("synthetic").value(value.synthetic).name("sourceRefs");w.sources(value.sourceRefs)
         w.name("days").beginArray();for(d in value.days.sortedBy{it.date}){w.beginObject().name("date").value(d.date.toString()).name("type").value(d.type.name)
-            w.nullable("holidayName",d.holidayName);w.nullable("evidenceRef",d.evidenceRef);w.endObject()};w.endArray()
+            w.nullable("holidayName",d.holidayName);w.nullable("evidenceRef",d.evidenceRef)
+            if (value.formatVersion == 2) w.name("statutoryHoliday").value(checkNotNull(d.statutoryHoliday))
+            w.endObject()
+        };w.endArray()
+        if (value.formatVersion == 2) {
+            w.name("periods").beginArray()
+            for (period in checkNotNull(value.periods).sortedWith(compareBy({ it.startDate }, { it.endDate }, { it.periodId }))) {
+                w.beginObject().name("periodId").value(period.periodId).name("title").value(period.title)
+                    .name("startDate").value(period.startDate.toString()).name("endDate").value(period.endDate.toString())
+                    .name("evidenceRef").value(period.evidenceRef).endObject()
+            }
+            w.endArray()
+        }
         if(checksum!=null)w.name("payloadSha256").value(checksum)
         w.endObject()
     }}.toString().toByteArray(Charsets.UTF_8)
     fun contentHash(value:AnnualCalendar):String=sha(payload(value))
     fun encode(value:AnnualCalendar):ByteArray=payload(value,contentHash(value))
-    private fun JsonReader.fields(expected:Set<String>,read:(String)->Unit) {
-        val seen=mutableSetOf<String>();beginObject();while(hasNext()){val key=nextName();calendarRequire(key in expected && seen.add(key));read(key)}
-        endObject();calendarRequire(seen==expected)
+    private fun JsonReader.fields(expected:Set<String>,optional:Set<String> = emptySet(),read:(String)->Unit) {
+        val seen=mutableSetOf<String>();beginObject();while(hasNext()){val key=nextName();calendarRequire((key in expected || key in optional) && seen.add(key));read(key)}
+        endObject();calendarRequire(seen.containsAll(expected))
     }
     private fun JsonReader.text(max:Int=500):String {calendarRequire(peek()==JsonToken.STRING);return nextString().also{calendarRequire(it.length<=max && it.none{c->c.isISOControl()})}}
     private fun JsonReader.nullText(max:Int=80):String?=if(peek()==JsonToken.NULL){nextNull();null}else text(max)
     private fun JsonReader.integer():Int {calendarRequire(peek()==JsonToken.NUMBER);val s=nextString();calendarRequire(s.matches(Regex("0|[1-9][0-9]*")));return s.toIntOrNull()?:throw CalendarFailure("年份超出支持范围")}
+    private fun JsonReader.flag(): Boolean {
+        calendarRequire(peek() == JsonToken.BOOLEAN)
+        return nextBoolean()
+    }
     private fun readSources(r:JsonReader):List<CalendarSource> {
         val list=mutableListOf<CalendarSource>();r.beginArray();while(r.hasNext()){
             calendarRequire(list.size<16);val values=mutableMapOf<String,String>()
@@ -56,6 +85,9 @@ object CalendarFormat {
     }
     fun decodeSources(text:String):List<CalendarSource> = JsonReader(StringReader(text)).use{r->val s=readSources(r);calendarRequire(r.peek()==JsonToken.END_DOCUMENT);s}
     fun verify(value:AnnualCalendar,allowSynthetic:Boolean=false) {
+        calendarRequire(value.formatVersion in 1..2,"不支持的日历格式版本")
+        val version2 = value.formatVersion == 2
+        calendarRequire((value.periods != null) == version2, "日历格式与假期区间字段不匹配")
         calendarRequire(value.year in 1..9999 && value.dataVersion.isNotBlank() && value.dataVersion.length<=80)
         calendarRequire(!value.synthetic || allowSynthetic,"合成测试日历不能用于正式导入")
         calendarRequire(sourcesJson(value.sourceRefs).length<=30000,"来源元数据过长，无法保证完整备份")
@@ -78,33 +110,78 @@ object CalendarFormat {
             if(d.type in setOf(CalendarDayType.LEGAL_HOLIDAY,CalendarDayType.ADJUSTED_REST_DAY,CalendarDayType.MAKEUP_WORKDAY))
                 calendarRequire(!d.holidayName.isNullOrBlank() && d.evidenceRef?.toIntOrNull() in value.sourceRefs.indices,"特殊日期缺少来源关联")
             if(d.evidenceRef!=null)calendarRequire(d.evidenceRef.toIntOrNull() in value.sourceRefs.indices)
+            calendarRequire((d.statutoryHoliday != null) == version2, "日历格式与法定节日字段不匹配")
+            if (version2 && d.type == CalendarDayType.LEGAL_HOLIDAY) calendarRequire(d.statutoryHoliday == true)
+            if (d.statutoryHoliday == true) {
+                calendarRequire(d.type.workStatus == CalendarWorkStatus.REST && d.evidenceRef?.toIntOrNull() in value.sourceRefs.indices,
+                    "法定节日标记与休息状态或来源冲突")
+            }
         }
+        value.periods?.let { verifyPeriods(it, value, first, last) }
     }
-    fun decode(input:InputStream,allowSynthetic:Boolean=false):VerifiedCalendar {
+
+    private fun verifyPeriods(periods: List<CalendarHolidayPeriod>, value: AnnualCalendar, first: LocalDate, last: LocalDate) {
+        calendarRequire(periods.size <= 32 && periods.map { it.periodId }.toSet().size == periods.size, "假期区间数量或标识无效")
+        for (period in periods) {
+            calendarRequire(period.periodId.isNotBlank() && period.periodId.length <= 120 && period.periodId.none { it.isISOControl() })
+            calendarRequire(period.title.isNotBlank() && period.title.length <= 80 && period.title.none { it.isISOControl() })
+            calendarRequire(period.startDate.year in 1..9999 && period.endDate.year in 1..9999 &&
+                period.startDate <= period.endDate && period.startDate <= last && period.endDate >= first, "假期区间不覆盖声明年度")
+            calendarRequire(period.evidenceRef.toIntOrNull() in value.sourceRefs.indices, "假期区间缺少有效来源")
+            calendarRequire(value.days.none { it.date in period && it.type.workStatus != CalendarWorkStatus.REST },
+                "假期区间与工作日安排冲突")
+        }
+        calendarRequire(periods.sortedBy { it.startDate }.zipWithNext().none { (a, b) -> a.endDate >= b.startDate },
+            "假期区间重叠")
+    }
+
+    private fun readPeriods(reader: JsonReader): List<CalendarHolidayPeriod> = buildList {
+        reader.beginArray()
+        while (reader.hasNext()) {
+            calendarRequire(size < 32)
+            val fields = mutableMapOf<String, String>()
+            reader.fields(setOf("periodId", "title", "startDate", "endDate", "evidenceRef")) {
+                fields[it] = reader.text(120)
+            }
+            add(CalendarHolidayPeriod(
+                fields.getValue("periodId"), fields.getValue("title"), LocalDate.parse(fields.getValue("startDate")),
+                LocalDate.parse(fields.getValue("endDate")), fields.getValue("evidenceRef"),
+            ))
+        }
+        reader.endArray()
+    }
+    fun decode(input:InputStream,allowSynthetic:Boolean=false,expectedArchiveSha256: String? = null):VerifiedCalendar {
         try {
             val out=ByteArrayOutputStream();val buf=ByteArray(8192);var size=0
             while(true){val n=input.read(buf);if(n<0)break;size+=n;calendarRequire(size<=MAX_BYTES,"日历文件超过1MiB上限");out.write(buf,0,n)}
-            val bytes=out.toByteArray();val decoder=Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+            val bytes=out.toByteArray()
+            val archiveSha = sha(bytes)
+            calendarRequire(expectedArchiveSha256 == null || archiveSha == expectedArchiveSha256, "日历文件SHA-256校验失败")
+            val decoder=Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
             val text=decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString()
             var year=0;var version="";var sources=emptyList<CalendarSource>();val days=mutableListOf<CalendarFileDay>();var checksum="";var synthetic=false
+            var formatVersion = 0
+            var periods: List<CalendarHolidayPeriod>? = null
             JsonReader(StringReader(text)).use { r ->r.isLenient=false
-                r.fields(setOf("formatVersion","region","year","dataVersion","synthetic","sourceRefs","days","payloadSha256")){key->when(key){
-                    "formatVersion"->calendarRequire(r.integer()==1,"不支持的日历格式版本")
+                r.fields(setOf("formatVersion","region","year","dataVersion","synthetic","sourceRefs","days","payloadSha256"), setOf("periods")){key->when(key){
+                    "formatVersion"->formatVersion=r.integer()
                     "region"->calendarRequire(r.text()=="CN-MAINLAND","不支持的日历地区")
                     "year"->year=r.integer();"dataVersion"->version=r.text(80)
-                    "synthetic"->{calendarRequire(r.peek()==JsonToken.BOOLEAN);synthetic=r.nextBoolean()}
+                    "synthetic"->synthetic=r.flag()
                     "sourceRefs"->sources=readSources(r)
                     "payloadSha256"->checksum=r.text(64)
+                    "periods"->periods=readPeriods(r)
                     "days"->{r.beginArray();while(r.hasNext()){
                         calendarRequire(days.size<366);var date:LocalDate?=null;var type:CalendarDayType?=null;var name:String?=null;var ref:String?=null
-                        r.fields(setOf("date","type","holidayName","evidenceRef")){k->when(k){"date"->date=LocalDate.parse(r.text(10));"type"->type=CalendarDayType.valueOf(r.text(40));"holidayName"->name=r.nullText();"evidenceRef"->ref=r.nullText(4)}}
-                        days+=CalendarFileDay(checkNotNull(date),checkNotNull(type),name,ref)
+                        var statutory: Boolean? = null
+                        r.fields(setOf("date","type","holidayName","evidenceRef"),setOf("statutoryHoliday")){k->when(k){"date"->date=LocalDate.parse(r.text(10));"type"->type=CalendarDayType.valueOf(r.text(40));"holidayName"->name=r.nullText();"evidenceRef"->ref=r.nullText(4);"statutoryHoliday"->statutory=r.flag()}}
+                        days+=CalendarFileDay(checkNotNull(date),checkNotNull(type),name,ref,statutory)
                     };r.endArray()}
                 }};calendarRequire(r.peek()==JsonToken.END_DOCUMENT)
             }
-            val value=AnnualCalendar(year,version,sources,days,synthetic);verify(value,allowSynthetic)
+            val value=AnnualCalendar(year,version,sources,days,synthetic,formatVersion,periods);verify(value,allowSynthetic)
             calendarRequire(checksum.matches(Regex("[0-9a-f]{64}")) && checksum==contentHash(value),"日历内容SHA-256校验失败")
-            return VerifiedCalendar(value,checksum,sha(bytes))
+            return VerifiedCalendar(value,checksum,archiveSha)
         } catch(e:CalendarFailure){throw e} catch(_:Exception){throw CalendarFailure("日历读取或格式校验失败，原数据未改变")}
     }
 }

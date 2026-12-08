@@ -4,8 +4,10 @@ import androidx.room.withTransaction
 import com.dailyflow.app.data.DailyFlowDatabase
 import com.dailyflow.app.backup.*
 import java.io.InputStream
+import java.io.IOException
 import java.time.Clock
 import java.time.LocalDate
+import java.time.DateTimeException
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,14 +26,43 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
     private val mutex=Mutex();private var prepared:CalendarPreview?=null
     val years get()=database.calendarDao().observeYears()
     suspend fun classify(date:LocalDate):CalendarClassification=withContext(Dispatchers.IO) {
-        val d=database.calendarDao().day(date)
-        val trusted=d?.let{database.calendarDao().dataset(it.datasetId)}?.reviewStatus.let{it in setOf("USER_CONFIRMED","BUILTIN_REVIEWED") || (allowSynthetic && it=="SYNTHETIC")}
-        if(d==null || !trusted)CalendarClassification(date,CalendarDayType.UNKNOWN) else CalendarClassification(date,CalendarDayType.valueOf(d.dayType),d.holidayName,d.datasetId)
+        val pack = database.withTransaction { verifiedLegacyYear(date.year) }
+        CalendarDateClassifier(listOfNotNull(pack)).classify(date)
+    }
+
+    private suspend fun verifiedLegacyYear(year: Int): VerifiedCalendar? {
+        val dao = database.calendarDao()
+        val active = dao.year(year) ?: return null
+        val dataset = dao.dataset(active.activeDatasetId) ?: return null
+        val synthetic = dataset.reviewStatus == "SYNTHETIC"
+        val trusted = dataset.reviewStatus in setOf("USER_CONFIRMED", "BUILTIN_REVIEWED") || (allowSynthetic && synthetic)
+        if (!trusted || dataset.year != year || dataset.region != active.region) return null
+
+        val rows = dao.days(dataset.datasetId)
+        return try {
+            val value = AnnualCalendar(year, dataset.dataVersion, CalendarFormat.decodeSources(dataset.sourceRefsJson),
+                rows.map { CalendarFileDay(it.date, CalendarDayType.valueOf(it.dayType), it.holidayName, it.evidenceRef) }, synthetic)
+            CalendarFormat.verify(value, allowSynthetic)
+            if (CalendarFormat.contentHash(value) == dataset.datasetId) {
+                VerifiedCalendar(value, dataset.datasetId, dataset.archiveSha256)
+            } else null
+        } catch (_: CalendarFailure) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        } catch (_: DateTimeException) {
+            null
+        } catch (_: IOException) {
+            null
+        }
     }
     suspend fun dataset(id:String)=withContext(Dispatchers.IO){database.calendarDao().dataset(id)}
     suspend fun preview(input:InputStream):CalendarPreview=input.use { source -> withContext(Dispatchers.IO){mutex.withLock{
         prepared=null
         val checked=CalendarFormat.decode(source,allowSynthetic);coroutineContext.ensureActive()
+        calendarRequire(checked.value.formatVersion == 1, "新版年度日历可离线校验，需支持新版存储后才能激活")
         calendarRequire(database.calendarDao().datasetsForVersion(checked.value.year,checked.value.dataVersion).all{it.datasetId==checked.datasetId},"已归档的同年度版本对应不同内容，请使用明确的新版本")
         val old=database.calendarDao().year(checked.value.year)
         old?.let { previous ->

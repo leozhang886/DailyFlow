@@ -7,12 +7,31 @@ import kotlinx.coroutines.flow.Flow
 
 enum class CalendarDayType { NORMAL_WORKDAY, NORMAL_REST_DAY, LEGAL_HOLIDAY, ADJUSTED_REST_DAY, MAKEUP_WORKDAY, UNKNOWN }
 
-data class CalendarClassification(val date: LocalDate, val type: CalendarDayType, val holidayName: String? = null,
-    val datasetId: String? = null) {
-    val isWorkday: Boolean? get() = when(type) {
-        CalendarDayType.NORMAL_WORKDAY, CalendarDayType.MAKEUP_WORKDAY -> true
-        CalendarDayType.UNKNOWN -> null
-        else -> false
+enum class CalendarWorkStatus { WORK, REST, UNKNOWN }
+
+internal val CalendarDayType.workStatus: CalendarWorkStatus get() = when (this) {
+    CalendarDayType.NORMAL_WORKDAY, CalendarDayType.MAKEUP_WORKDAY -> CalendarWorkStatus.WORK
+    CalendarDayType.NORMAL_REST_DAY, CalendarDayType.ADJUSTED_REST_DAY, CalendarDayType.LEGAL_HOLIDAY -> CalendarWorkStatus.REST
+    CalendarDayType.UNKNOWN -> CalendarWorkStatus.UNKNOWN
+}
+
+data class CalendarClassification(
+    val date: LocalDate,
+    val type: CalendarDayType,
+    val holidayName: String? = null,
+    val datasetId: String? = null,
+    val statutoryHoliday: Boolean? = null,
+    val inHolidayPeriod: Boolean? = null,
+    val holidayPeriod: CalendarHolidayPeriod? = null,
+    val yearConfirmed: Boolean = false,
+    val dataVersion: String? = null,
+    val sources: List<CalendarSource> = emptyList(),
+) {
+    val workStatus get() = type.workStatus
+    val isWorkday: Boolean? get() = when (workStatus) {
+        CalendarWorkStatus.WORK -> true
+        CalendarWorkStatus.REST -> false
+        CalendarWorkStatus.UNKNOWN -> null
     }
     val isRestDay: Boolean? get() = isWorkday?.not()
     val isMakeupWorkday get() = type == CalendarDayType.MAKEUP_WORKDAY
