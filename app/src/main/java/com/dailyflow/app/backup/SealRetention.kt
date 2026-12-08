@@ -58,7 +58,7 @@ internal object SealRetention {
         val metadata = DatabaseFileLifecycle.read(status)
         requireBackup(metadata.getInt("format") == 1 && metadata.getString("state") == "VALIDATED_FOR_OPEN" &&
             metadata.getString("source") == source && metadata.getString("operationId") == folder.name.removePrefix("preflight-") &&
-            metadata.getInt("schema") in setOf(5,6) && !metadata.getBoolean("hasUnsafeAlarm"))
+            metadata.getInt("schema") in setOf(5, 6, 7) && !metadata.getBoolean("hasUnsafeAlarm"))
         val image = metadata.getString("imageSha256")
         requireBackup(image.matches(hash) && metadata.getJSONObject("recordCounts").getLong("tasks") >= 0)
         val members = mutableListOf(status, File(folder, "seal-manifest.json"), File(folder, "seal.sha256"))
