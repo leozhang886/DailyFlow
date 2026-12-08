@@ -11,9 +11,17 @@ android {
         applicationId = "com.dailyflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.10.0-calendar-data-dev"
+        versionCode = 12
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    buildTypes {
+        release {
+            isDebuggable = false
+            isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = null
+        }
     }
     buildFeatures {
         compose = true
