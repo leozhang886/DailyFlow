@@ -48,6 +48,12 @@ interface CalendarUserDao {
     @Query("SELECT * FROM personal_day_overrides WHERE region=:region AND date=:date")
     fun observeDay(date: LocalDate, region: String = MAINLAND_REGION): Flow<PersonalDayOverride?>
 
+    @Query("SELECT * FROM personal_day_overrides WHERE region=:region AND date BETWEEN :first AND :last")
+    suspend fun days(first: LocalDate, last: LocalDate, region: String = MAINLAND_REGION): List<PersonalDayOverride>
+
+    @Query("SELECT * FROM personal_day_overrides WHERE pendingSyncRevision IS NOT NULL ORDER BY date")
+    suspend fun pendingDays(): List<PersonalDayOverride>
+
     @Upsert suspend fun saveDay(value: PersonalDayOverride)
 
     @Insert suspend fun addEvent(value: HistoryAdjustmentEvent)

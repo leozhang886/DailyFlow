@@ -419,8 +419,10 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         return try {
             progress(BackupProgress("数据已提交，正在同步提醒与小组件", cancellable = false)); fault("after-commit")
             val outcome=engine().retrySynchronizationReport(synchronizer()::pendingState)
-            if(context.applicationContext is com.dailyflow.app.DailyFlowApplication && liveDatabase().calendarDao().pendingYears().isNotEmpty()) {
-                try{com.dailyflow.app.calendar.CalendarSync.request(context)}catch(_:Exception){/* Pending generation survives; onResume retries enqueue. */}
+            (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.let { app ->
+                try { com.dailyflow.app.calendar.CalendarSync.requestPending(app) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* Pending generations survive; startup retries enqueue. */ }
             }
             result.copy(synchronizationPending = !outcome.completed,syncOutcome=outcome)
         } catch (e: CancellationException) { throw e }
@@ -430,8 +432,14 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         val alarm = p.stage.reminderDao().alarm() ?: return null
         val late = clock.millis() - alarm.dueAt
         if (alarm.state !in setOf("PLANNED", "EXACT", "INEXACT", "ERROR", "NOTIFY_ERROR") || alarm.dueAt > clock.millis() || late !in 0..ReminderEngine.LATE_WINDOW) return null
-        val snapshot = p.stage.reminderDao().snapshot()
-        if (alarm.taskId != ReminderEngine.MAINTENANCE && snapshot.plan(com.dailyflow.app.reminders.ReminderKey(alarm.taskId, alarm.date), clock.zone)?.dueAt != alarm.dueAt) return null
+        val zone = clock.zone
+        val now = clock.instant()
+        val snapshot = com.dailyflow.app.reminders.reminderSnapshot(
+            p.stage, com.dailyflow.app.calendar.CalendarRepository(p.stage, clock), now, zone,
+        )
+        if (alarm.taskId != ReminderEngine.MAINTENANCE &&
+            snapshot.plan(com.dailyflow.app.reminders.ReminderKey(alarm.taskId, alarm.date), zone,
+                today = now.atZone(zone).toLocalDate())?.dueAt != alarm.dueAt) return null
         return alarm.copy(token = UUID.randomUUID().toString(), state = "PLANNED", detail = "", decisionStamp = null)
     }
     private fun calendarMaximum(db: SupportSQLiteDatabase): Long = BackupSchema.calendarMaximum(db)

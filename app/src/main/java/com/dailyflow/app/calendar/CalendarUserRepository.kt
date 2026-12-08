@@ -63,6 +63,8 @@ class CalendarUserRepository(
     private val clock: Clock,
     private val context: Context? = null,
     private val fault: (String) -> Unit = {},
+    private val reminderCoordinator: com.dailyflow.app.reminders.ReminderEngine? = null,
+    private val afterCommit: suspend () -> Unit = {},
 ) {
     private val dao get() = database.calendarUserDao()
     fun observeDay(date: LocalDate) = dao.observeDay(date)
@@ -71,8 +73,8 @@ class CalendarUserRepository(
         withContext(Dispatchers.IO) {
             require(date.year in 1..9999) { "日期超出支持范围" }
             val lease = context?.let(DatabaseFileLifecycle::acquire)
-            try {
-                database.withTransaction {
+            val changed = try {
+                val save: suspend () -> Boolean = { database.withTransaction {
                     val past = date < LocalDate.now(clock)
                     require(!past || confirmPast) { "历史日期需要明确确认" }
                     if (context != null) {
@@ -97,9 +99,16 @@ class CalendarUserRepository(
                         HistoryAdjustments.record(dao, date, null, action, occurrence(old), occurrence(next), now)
                     }
                     true
-                }
+                } }
+                if (reminderCoordinator == null) save() else reminderCoordinator.exclusive(save)
             } finally {
                 lease?.close()
             }
+            if (changed) {
+                try { afterCommit() }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { /* The committed revision will be retried on entry. */ }
+            }
+            changed
         }
 }

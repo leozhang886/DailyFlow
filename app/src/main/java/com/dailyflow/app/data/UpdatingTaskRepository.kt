@@ -29,6 +29,10 @@ class UpdatingTaskRepository(private val delegate: TaskRepository, private val c
     override suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean) {
         delegate.setCompleted(taskId, date, completed); notifyChanged()
     }
+    override suspend fun completeFromDecision(taskId: String, date: LocalDate, expectedCompleted: Boolean,
+        expectedRevision: Long, target: Boolean, stamp: String, today: () -> LocalDate) =
+        delegate.completeFromDecision(taskId, date, expectedCompleted, expectedRevision, target, stamp, today)
+            .also { if (it == CompletionResult.APPLIED) notifyChanged() }
     override suspend fun completeFromSnapshot(taskId: String, date: LocalDate, expectedCompleted: Boolean, expectedRevision: Long, target: Boolean, today: () -> LocalDate): CompletionResult =
         delegate.completeFromSnapshot(taskId, date, expectedCompleted, expectedRevision, target, today).also { notifyChanged() }
 }

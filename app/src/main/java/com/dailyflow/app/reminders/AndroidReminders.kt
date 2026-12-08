@@ -27,14 +27,19 @@ object ReminderIntents {
     const val TOKEN = "reminderToken"
     private fun uri(authority: String, key: ReminderKey) = Uri.Builder().scheme("dailyflow").authority(authority)
         .appendPath(key.taskId).appendPath(key.date.toString()).build()
-    fun alarm(context: Context, value: ReminderAlarmEntity) = Intent(context, ReminderReceiver::class.java)
-        .setAction(ALARM).setData(uri("reminder-alarm", ReminderKey(value.taskId, value.date))).putExtra(TOKEN, value.token)
+    fun alarm(context: Context, value: ReminderAlarmEntity, tokenInUri: Boolean = value.decisionStamp != null) =
+        Intent(context, ReminderReceiver::class.java).setAction(ALARM)
+            .setData(uri("reminder-alarm", ReminderKey(value.taskId, value.date)).buildUpon()
+                .apply { if (tokenInUri) appendPath(value.token) }.build()).putExtra(TOKEN, value.token)
     fun detail(context: Context, key: ReminderKey) = Intent(context, MainActivity::class.java)
         .setAction(OPEN).setData(uri("reminder", key)).putExtra("reminderTaskId", key.taskId).putExtra("reminderDate", key.date.toString())
         .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     private fun key(intent: Intent, authority: String): ReminderKey? = try {
         val data = requireNotNull(intent.data)
-        require(data.scheme == "dailyflow" && data.authority == authority && data.pathSegments.size == 2)
+        require(data.scheme == "dailyflow" && data.authority == authority && data.query == null && data.fragment == null)
+        val parts = data.pathSegments
+        require(parts.size == 2 || (authority == "reminder-alarm" && parts.size == 3 &&
+            parts[2] == intent.getStringExtra(TOKEN)))
         val id = data.pathSegments[0];require(id.isNotBlank() && id.length <= 100)
         ReminderKey(id, LocalDate.parse(data.pathSegments[1]))
     } catch (_: Exception) { null }
@@ -58,8 +63,13 @@ class AndroidReminderScheduler(private val context: Context) : ReminderScheduler
         return "INEXACT"
     }
     override fun cancel(alarm: ReminderAlarmEntity) {
-        val pending = PendingIntent.getBroadcast(context, 0, ReminderIntents.alarm(context, alarm), PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
-        manager.cancel(pending);pending.cancel()
+        // Restore journals written before 2D preserve the token but do not store its decision stamp.
+        for (tokenInUri in listOf(false, true)) {
+            val pending = PendingIntent.getBroadcast(context, 0, ReminderIntents.alarm(context, alarm, tokenInUri),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: continue
+            manager.cancel(pending)
+            pending.cancel()
+        }
     }
 }
 
@@ -134,7 +144,10 @@ class ReminderBootReceiver : BroadcastReceiver() {
         val app = context.applicationContext as? DailyFlowApplication ?: return
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try { app.reminders.refresh() }
+            try {
+                app.reminders.refresh()
+                com.dailyflow.app.calendar.CalendarSync.requestPending(app)
+            }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { requestReminderRepair(context) }
             finally { pending.finish() }
@@ -151,7 +164,10 @@ private fun requestReminderRepair(context: Context) {
 }
 class ReminderRepairWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
-        (applicationContext as DailyFlowApplication).reminders.refresh();Result.success()
+        val app = applicationContext as DailyFlowApplication
+        app.reminders.refresh()
+        com.dailyflow.app.calendar.CalendarSync.requestPending(app)
+        Result.success()
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
 }

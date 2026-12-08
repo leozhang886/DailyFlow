@@ -22,23 +22,32 @@ data class CalendarImportResult(val changed:Boolean,val year:Int,val revision:Lo
 
 class CalendarRepository(private val database:DailyFlowDatabase, private val clock:Clock=Clock.systemDefaultZone(),
     private val context:android.content.Context?=null, private val afterCommit:suspend()->Unit={},
-    private val fault:(String)->Unit={}, private val allowSynthetic:Boolean=false) {
+    private val fault:(String)->Unit={}, private val allowSynthetic:Boolean=false,
+    private val reminderCoordinator: com.dailyflow.app.reminders.ReminderEngine? = null) {
     private val mutex=Mutex();private var prepared:CalendarPreview?=null
-    val personal = CalendarUserRepository(database, clock, context)
+    val personal = CalendarUserRepository(database, clock, context,
+        reminderCoordinator = reminderCoordinator, afterCommit = afterCommit)
     val years get()=database.calendarDao().observeYears()
     suspend fun classify(date:LocalDate):CalendarClassification=withContext(Dispatchers.IO) {
         database.withTransaction {
-            val selected = activeCalendar(date.year)
-            val current = selected.first ?: return@withTransaction CalendarDateClassifier.unknown(date, selected.second)
-            val adjacent = if (current.value.formatVersion == 2) listOfNotNull(activeCalendar(date.year - 1).first,
-                activeCalendar(date.year + 1).first) else emptyList()
-            CalendarDateClassifier(listOf(current) + adjacent).classify(date)
+            decisionCalendars(setOf(date.year), emptyList()).day(date).classification
         }
     }
 
-    private suspend fun activeCalendar(year: Int): Pair<VerifiedCalendar?, CalendarVerification> {
+    // Call within the same Room transaction as the task and recurrence reads.
+    internal suspend fun decisionCalendars(
+        years: Set<Int>, personalDays: List<PersonalDayOverride>,
+        fixture: ((LocalDate) -> CalendarClassification)? = null,
+    ): DecisionCalendars {
         val dao = database.calendarDao()
-        val active = dao.year(year) ?: return null to CalendarVerification()
+        val rows = years.flatMap { listOf(it - 1, it, it + 1) }.toSet().associateWith { dao.year(it) }
+        val checked = rows.mapValues { (year, row) -> activeCalendar(year, row) }
+        return DecisionCalendars(rows, checked, personalDays.associateBy { it.date }, fixture)
+    }
+
+    private suspend fun activeCalendar(year: Int, active: CalendarYearEntity?): Pair<VerifiedCalendar?, CalendarVerification> {
+        val dao = database.calendarDao()
+        if (active == null) return null to CalendarVerification()
         val activeSelection = CalendarVerification(activation = CalendarActivationStatus.ACTIVE)
         val dataset = dao.dataset(active.activeDatasetId)
         if (dataset == null || dataset.year != year || dataset.region != active.region) {
@@ -71,6 +80,8 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
         }
         return pack to (pack?.verification ?: verification.copy(integrity = CalendarIntegrityStatus.FAILED))
     }
+    private suspend fun activeCalendar(year: Int) = activeCalendar(year, database.calendarDao().year(year))
+
     suspend fun dataset(id:String)=withContext(Dispatchers.IO){database.calendarDao().dataset(id)}
     suspend fun preview(input:InputStream):CalendarPreview=input.use { source -> withContext(Dispatchers.IO){mutex.withLock{
         prepared=null
@@ -114,7 +125,8 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
         CalendarFormat.verify(value.calendar,allowSynthetic)
         calendarRequire(CalendarFormat.contentHash(value.calendar)==value.datasetId)
         val lease=context?.let{DatabaseFileLifecycle.acquire(it)}
-        val result=try { database.withTransaction {
+        val result = try {
+            val activate: suspend () -> CalendarImportResult = { database.withTransaction {
             coroutineContext.ensureActive()
             context?.let {
                 calendarRequire(!ActiveDatabase.rescuePending(it) && !DatabaseOpenSafety.currentBlocked(it),"数据库安全状态未确认，年度导入已停止")
@@ -154,7 +166,9 @@ class CalendarRepository(private val database:DailyFlowDatabase, private val clo
             dao.saveYear(CalendarYearEntity("CN-MAINLAND",value.calendar.year,value.datasetId,revision,revision))
             fault("calendar-before-commit")
             CalendarImportResult(true,value.calendar.year,revision,true)
-        }} finally{lease?.close()}
+            } }
+            if (reminderCoordinator == null) activate() else reminderCoordinator.exclusive(activate)
+        } finally { lease?.close() }
         prepared=null
         try{afterCommit()}catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){/* Persisted generation remains pending. */}
         result

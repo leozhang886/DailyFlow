@@ -84,7 +84,7 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
         state.loading -> "正在加载今日任务…"
         state.attention != null -> state.attention.message
         state.error -> "暂时无法读取任务，请点刷新重试"
-        state.tasks.isEmpty() -> "今天暂无任务，点此打开 App 添加"
+        state.tasks.isEmpty() && state.pendingCalendarCount == 0 -> "今天暂无任务，点此打开 App 添加"
         else -> null
     }
     val shortStatus = when {
@@ -94,7 +94,14 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
         else -> "暂无任务"
     }
     val progressHeight = measure.px(2f) + measure.px(4f)
+    val pending = state.pendingCalendarCount
+    val pendingSummary = if (pending == 0) null else {
+        val count = "${state.completedCount}/${state.tasks.size}"
+        listOf("$count · 待确认 $pending", "$count\n待确认 $pending", "$count\n待确认", "待确认")
+            .asSequence().map { measure.measure(it, 13f, widthPx, 2) }.first { it.complete || it.text == "待确认" }
+    }
     val normalSummary = when {
+        healthy && pendingSummary != null -> pendingSummary
         state.loading -> measure.measure(shortStatus, 13f, widthPx, 1)
         attention -> measure.measure("计数暂不可用", 13f, widthPx, 1)
         compactCompletion || (state.allCompleted && statusFooter == null) -> measure.measure("全部完成", 13f, widthPx, 1)
@@ -141,7 +148,21 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
     val sectionGap = if (afterText >= measure.px(4f)) 4.dp else 0.dp
     val afterSummary = afterText - measure.px(sectionGap.value)
     val showProgress = healthy && progressHeight <= afterSummary
-    val rowSpace = afterSummary - if (showProgress) progressHeight else 0
+    val contentSpace = afterSummary - if (showProgress) progressHeight else 0
+    val dateContext = state.calendar?.let { calendar ->
+        listOfNotNull(
+            calendar.holidayName?.takeIf { calendar.statutoryHoliday == true }?.let { "法定节日 $it" },
+            when (calendar.personalWorkStatus) {
+                com.dailyflow.app.calendar.CalendarWorkStatus.WORK -> "个人工作日"
+                com.dailyflow.app.calendar.CalendarWorkStatus.REST -> "个人休息日"
+                else -> null
+            },
+        ).joinToString(" · ")
+    }.orEmpty()
+    val dateContextLine = if (healthy && showMetadata && dateContext.isNotBlank())
+        measure.measure(dateContext, 11f, widthPx, 1).takeIf { it.complete && it.heightPx + measure.px(48f) <= contentSpace }
+    else null
+    val rowSpace = contentSpace - (dateContextLine?.heightPx ?: 0)
     val rows = if (statusMessage == null) {
         measureTaskRows(state.tasks, layout, showMetadata, measure, headerWidth, rowSpace)
     } else {
@@ -156,7 +177,9 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
             footer(label).takeIf(::fitsFooter) ?: footer("打开全部").takeIf(::fitsFooter) ?: safeFooter
         }
     }
-    val dateSemantics = GlanceModifier.semantics { contentDescription = fullDate }
+    val dateSemantics = GlanceModifier.semantics {
+        contentDescription = if (dateContext.isBlank()) fullDate else "$fullDate · $dateContext"
+    }
     val openAction = GlanceModifier.clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))
         .semantics { contentDescription = if (attention) "打开 App 处理" else footerLabel.text }
     Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface)
@@ -177,6 +200,7 @@ internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalD
             LinearProgressIndicator(progress = state.progress, modifier = GlanceModifier.fillMaxWidth().height(4.dp), color = accent, backgroundColor = muted)
         }
         if (sectionGap.value > 0f) Spacer(GlanceModifier.height(sectionGap))
+        dateContextLine?.let { Text(it.text, maxLines = 1, style = TextStyle(color = muted, fontSize = 11.sp)) }
         Column(GlanceModifier.fillMaxWidth().defaultWeight()) {
             if (statusBody != null && statusBody.heightPx <= rowSpace) {
                 Text(statusBody.text, maxLines = statusBody.lines,

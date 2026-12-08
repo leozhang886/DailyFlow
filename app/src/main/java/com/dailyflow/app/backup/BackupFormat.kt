@@ -30,6 +30,14 @@ object BackupFormat {
     const val VERSION = 4
     const val CONFLICT_VERSION = 5
     private val formatSchemas = mapOf(1 to 5, 2 to 6, 3 to 6, VERSION to 7, CONFLICT_VERSION to 7)
+    internal fun supportsCalendarRuleWrites(schema: Int): Boolean =
+        formatSchemas[VERSION] == schema && formatSchemas[CONFLICT_VERSION] == schema &&
+            (1..3).map(formatSchemas::get) == listOf(5, 6, 6) &&
+            BackupSchema.tablesFor(schema).map { it.name }.containsAll(
+                listOf("recurrence_versions", "completed_occurrence_snapshots", "calendar_years",
+                    "personal_day_overrides", "history_adjustment_events", "reminder_alarm"),
+            )
+
     private fun requiresConflicts(format: Int) = format == 3 || format == CONFLICT_VERSION
     const val MAX_EXTENDED_ARCHIVE = 384L * 1024 * 1024
     const val LEGACY_MAX_ARCHIVE = 32L * 1024 * 1024

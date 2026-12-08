@@ -15,18 +15,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 object WidgetActions {
+    internal const val DECISION_PROTOCOL = 3
     val format = ActionParameters.Key<Int>("completionFormat")
     val taskId = ActionParameters.Key<String>("taskId")
     val date = ActionParameters.Key<String>("date")
     val expected = ActionParameters.Key<Boolean>("expected")
     val revision = ActionParameters.Key<Long>("revision")
     val target = ActionParameters.Key<Boolean>("target")
-    fun parameters(task: TaskOccurrence) = actionParametersOf(format to 2, taskId to task.taskId, date to task.date.toString(),
-        expected to task.completed, revision to task.stateRevision, target to !task.completed)
+    val stamp = ActionParameters.Key<String>("decisionStamp")
+    fun parameters(task: TaskOccurrence) = actionParametersOf(format to DECISION_PROTOCOL, taskId to task.taskId,
+        date to task.date.toString(), expected to task.completed, revision to task.stateRevision,
+        target to !task.completed, stamp to (task.decisionStamp ?: ""))
     fun command(params: ActionParameters): WidgetCommand? = try {
-        require(params[format] == 2) // Upgrade-era callbacks lack this protocol marker: refresh only.
+        require(params[format] == DECISION_PROTOCOL)
         WidgetCommand(requireNotNull(params[taskId]), LocalDate.parse(requireNotNull(params[date])),
-            requireNotNull(params[expected]), requireNotNull(params[revision]), requireNotNull(params[target])).also { require(validWidgetCommand(it)) }
+            requireNotNull(params[expected]), requireNotNull(params[revision]), requireNotNull(params[target]),
+            requireNotNull(params[stamp])).also { require(validWidgetCommand(it)) }
     } catch (_: Exception) { null }
 }
 
@@ -41,7 +45,7 @@ internal suspend fun performWidgetCommand(context: Context, command: WidgetComma
         val result = withContext(Dispatchers.IO) {
             try {
                 val app = context.applicationContext as DailyFlowApplication
-                if (command == null) WidgetActionResult.STALE else WidgetController(app.repository).execute(command)
+                if (command?.decisionStamp == null) WidgetActionResult.STALE else WidgetController(app.repository).execute(command)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { WidgetActionResult.FAILED }
         }

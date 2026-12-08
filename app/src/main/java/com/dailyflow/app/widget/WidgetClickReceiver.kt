@@ -14,13 +14,14 @@ import kotlinx.coroutines.*
 object WidgetClickIntents {
     const val COMPLETE = "com.dailyflow.app.WIDGET_COMPLETE_SNAPSHOT"
     fun intent(context: Context, widgetId: Int, task: TaskOccurrence) = intent(context, widgetId,
-        WidgetCommand(task.taskId, task.date, task.completed, task.stateRevision, !task.completed))
+        task.widgetCommand())
     internal fun intent(context: Context, widgetId: Int, command: WidgetCommand): Intent {
         require(widgetId >= 0 && validWidgetCommand(command))
         val data = Uri.Builder().scheme("dailyflow").authority("widget-completion")
             .appendPath(widgetId.toString()).appendPath(command.taskId).appendPath(command.date.toString())
             .appendPath(command.revision.toString()).appendPath(if(command.expected)"1" else "0")
-            .appendPath(if(command.target)"1" else "0").build()
+            .appendPath(if(command.target)"1" else "0")
+            .apply { command.decisionStamp?.let { appendPath(it) } }.build()
         return Intent(context, WidgetClickReceiver::class.java).setAction(COMPLETE).setPackage(context.packageName).setData(data)
     }
     internal fun decode(context: Context, intent: Intent): Pair<Int, WidgetCommand>? = try {
@@ -28,10 +29,10 @@ object WidgetClickIntents {
         require(intent.`package` == context.packageName)
         val uri = requireNotNull(intent.data); require(uri.toString().length <= 1024 && uri.scheme == "dailyflow" && uri.authority == "widget-completion")
         require(uri.query == null && uri.fragment == null)
-        val p = uri.pathSegments;require(p.size == 6)
+        val p = uri.pathSegments;require(p.size == 6 || p.size == 7)
         val widgetId = p[0].toInt();require(widgetId >= 0)
         require(p[4] in setOf("0","1") && p[5] in setOf("0","1"))
-        val command = WidgetCommand(p[1],LocalDate.parse(p[2]),p[4]=="1",p[3].toLong(),p[5]=="1")
+        val command = WidgetCommand(p[1],LocalDate.parse(p[2]),p[4]=="1",p[3].toLong(),p[5]=="1",p.getOrNull(6))
         require(validWidgetCommand(command) && uri == intent(context,widgetId,command).data)
         widgetId to command
     } catch (_: Exception) { null }

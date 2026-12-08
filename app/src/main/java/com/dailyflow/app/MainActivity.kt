@@ -91,7 +91,7 @@ class MainActivity : ComponentActivity() {
             val app=application as DailyFlowApplication
             app.reminders.refresh()
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                if(app.database.calendarDao().pendingYears().isNotEmpty())com.dailyflow.app.calendar.CalendarSync.request(app)
+                com.dailyflow.app.calendar.CalendarSync.requestPending(app)
             }
         } }
     }

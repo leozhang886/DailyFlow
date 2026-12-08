@@ -3,8 +3,6 @@ package com.dailyflow.app.widget
 import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.backup.ActiveDatabase
 import com.dailyflow.app.backup.DatabaseOpenSafety
-import com.dailyflow.app.domain.TaskListOptions
-import com.dailyflow.app.domain.organizeTasks
 import java.time.LocalDate
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -46,10 +44,10 @@ class WidgetStateStore(private val app: DailyFlowApplication) {
                 else -> null
             }
             if (attention != null) flowOf(WidgetSnapshot(day, attention = attention))
-            else app.repository.observeDay(day).map { tasks ->
+            else app.repository.observeDecisionDay(day).map { tasks ->
                 if (ActiveDatabase.rescuePending(app) || DatabaseOpenSafety.currentBlocked(app))
                     WidgetSnapshot(day, attention = WidgetAttention.RECOVERY_REQUIRED)
-                else WidgetSnapshot(day, organizeTasks(tasks, TaskListOptions()))
+                else widgetSnapshot(day, tasks)
             }
         })
     }.catch { e ->

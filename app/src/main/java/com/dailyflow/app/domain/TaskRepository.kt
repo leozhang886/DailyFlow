@@ -2,6 +2,7 @@ package com.dailyflow.app.domain
 
 import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 
 interface TaskRepository {
     /** Swap two global task positions only when both persisted snapshot positions still match. */
@@ -16,6 +17,8 @@ interface TaskRepository {
     val calendarRuleEditingEnabled: Boolean get() = false
     fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>>
     fun observePlannedDay(date: LocalDate): Flow<List<TaskOccurrence>> = observeDay(date)
+    fun observeDecisionDay(date: LocalDate): Flow<DecisionDay> =
+        observePlannedDay(date).map { tasks -> DecisionDay(tasks) }
     suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule? = null): String
     suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope)
     suspend fun delete(taskId: String, date: LocalDate, scope: EditScope)
@@ -23,5 +26,7 @@ interface TaskRepository {
     suspend fun createTask(draft: TaskDraft): String = throw UnsupportedOperationException("Draft creation unavailable")
     suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope): Unit = throw UnsupportedOperationException("Draft editing unavailable")
     suspend fun completeFromSnapshot(taskId: String, date: LocalDate, expectedCompleted: Boolean, expectedRevision: Long, target: Boolean, today: () -> LocalDate = { LocalDate.now() }): CompletionResult = throw UnsupportedOperationException("Snapshot completion unavailable")
+    suspend fun completeFromDecision(taskId: String, date: LocalDate, expectedCompleted: Boolean, expectedRevision: Long,
+        target: Boolean, stamp: String, today: () -> LocalDate): CompletionResult = CompletionResult.STALE
     suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean)
 }

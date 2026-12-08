@@ -65,9 +65,15 @@ data class TaskOccurrence(
     val reminderDeliveryStatus: String? = null,
     val completedAt: Long? = null, val historyContentOrigin: String? = null,
     val qualification: OccurrenceQualification = OccurrenceQualification.MATCH,
+    val decisionStamp: String? = null,
 )
 
-/** UI write model. Time is display-only in 2C, not an alarm. */
+data class DecisionDay(
+    val tasks: List<TaskOccurrence>,
+    val calendar: com.dailyflow.app.calendar.CalendarClassification? = null,
+)
+
+/** Task and reminder form values, saved together. */
 data class TaskDraft(
     val title: String = "",
     val note: String = "",

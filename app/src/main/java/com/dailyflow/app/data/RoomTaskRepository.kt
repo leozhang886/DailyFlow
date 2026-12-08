@@ -3,9 +3,9 @@ package com.dailyflow.app.data
 import androidx.room.withTransaction
 import com.dailyflow.app.calendar.CalendarClassification
 import com.dailyflow.app.calendar.CalendarRepository
+import com.dailyflow.app.calendar.CalendarDecisionSnapshot
 import com.dailyflow.app.calendar.HistoryAction
 import com.dailyflow.app.calendar.HistoryAdjustments
-import com.dailyflow.app.calendar.PersonalDayMode
 import com.dailyflow.app.reminders.ReminderRepository
 import com.dailyflow.app.reminders.ReminderDeviceClock
 import com.dailyflow.app.domain.*
@@ -31,28 +31,23 @@ class RoomTaskRepository internal constructor(
     private val reminders = ReminderRepository(database, clock)
     private val calendars = CalendarRepository(database, clock)
 
-    private suspend fun classification(date: LocalDate): CalendarClassification {
-        val official = calendarFixture?.invoke(date) ?: calendars.classify(date)
-        val personal = PersonalDayMode.fromStored(database.calendarUserDao().day(date)?.mode)?.role
-        return official.copy(personalWorkStatus = personal ?: official.personalWorkStatus)
-    }
+    private suspend fun calendarDecision(date: LocalDate): CalendarDecisionSnapshot =
+        calendars.decisionCalendars(setOf(date.year), listOfNotNull(database.calendarUserDao().day(date)),
+            calendarFixture).day(date)
 
-    private fun exceptionOverride(present: Boolean, deleted: Boolean?, mode: String?) =
-        mode?.let(OccurrenceOverride::valueOf) ?: when {
-            deleted == true -> OccurrenceOverride.SKIP
-            present -> OccurrenceOverride.FORCE
-            else -> OccurrenceOverride.FOLLOW_RULE
-        }
-
-    private suspend fun resolveDay(rows: List<DailyTaskRow>, date: LocalDate): List<TaskOccurrence> {
-        val today = LocalDate.now(clock)
-        val calendar = if (date >= today && rows.any { it.rule?.frequency?.usesCalendar == true }) classification(date) else null
+    private suspend fun resolveDay(rows: List<DailyTaskRow>, date: LocalDate,
+        snapshot: CalendarDecisionSnapshot? = null): List<TaskOccurrence> {
+        val zone = clock.zone
+        val today = clock.instant().atZone(zone).toLocalDate()
+        val calendar = if (date >= today && rows.any { it.rule?.frequency?.usesCalendar == true })
+            snapshot ?: calendarDecision(date) else null
         return rows.mapNotNull { row ->
             val rule = row.rule?.toDomain()
-            val qualified = RecurrenceEngine.qualification(OccurrenceContext(row.task.startDate, row.ruleAnchor,
-                row.task.stoppedFrom, exceptionOverride(row.exceptionId != null, row.exceptionDeleted, row.exceptionOccurrenceMode), row.dayCompleted == true),
-                rule, date, today, calendar)
-            if (qualified == OccurrenceQualification.NO_MATCH) return@mapNotNull null
+            val decision = occurrenceDecision(row.task, date, today, zone, rule, row.ruleAnchor,
+                occurrenceOverride(row.exceptionId != null, row.exceptionDeleted, row.exceptionOccurrenceMode),
+                row.exceptionId != null, row.dayCompleted == true, calendar.takeIf { rule?.frequency?.usesCalendar == true },
+                row.titleOverride, row.noteOverride, row.scheduledMinuteOverride, row.timeOverridden, row.priorityOverride)
+            if (decision.qualification == OccurrenceQualification.NO_MATCH) return@mapNotNull null
             TaskOccurrence(row.task.id,date,if(row.dayCompleted==true)row.completedTitle?:row.titleOverride?:row.task.title else row.titleOverride?:row.task.title,
             if(row.dayCompleted==true)row.completedNote?:row.noteOverride?:row.task.note else row.noteOverride?:row.task.note,
             row.dayCompleted?:false,row.rule!=null,row.exceptionId!=null,
@@ -60,14 +55,24 @@ class RoomTaskRepository internal constructor(
             row.completedPriority?.takeIf{row.dayCompleted==true}?.let{Priority.entries[it]}?:row.priorityOverride?:row.task.priority,rule,row.task.stateRevision,
             row.task.sortOrder,row.task.createdAt,
             row.reminderEnabled?.let { ReminderSetting(it, row.reminderMinute ?: 480, row.reminderOffset ?: 0) }, row.reminderDeliveryStatus,row.completedAt.takeIf{row.dayCompleted==true},if(row.dayCompleted==true)row.historyContentOrigin?:"LEGACY_CURRENT" else null,
-                qualification = qualified)
+                qualification = decision.qualification, decisionStamp = decision.stamp)
         }
     }
 
+    private fun dayCandidates(date: LocalDate) = combine(
+        dao.observeDayCandidates(date), dao.observeCalendarSignal(), dao.observePersonalDateSignal(date),
+    ) { candidates, _, _ -> candidates }
+
+    override fun observeDecisionDay(date: LocalDate): Flow<DecisionDay> =
+        dayCandidates(date).map {
+            database.withTransaction {
+                val calendar = calendarDecision(date)
+                DecisionDay(resolveDay(dao.getDayCandidates(date), date, calendar), calendar.classification)
+            }
+        }.distinctUntilChanged()
+
     override fun observePlannedDay(date: LocalDate): Flow<List<TaskOccurrence>> {
-        val rows = dao.observeDayCandidates(date)
-        return combine(rows, dao.observeCalendarSignal(), dao.observePersonalDateSignal(date)) { candidates, _, _ -> candidates }
-            .map { candidates ->
+        return dayCandidates(date).map { candidates ->
                 if (candidates.any { it.rule?.frequency?.usesCalendar == true }) {
                     database.withTransaction { resolveDay(dao.getDayCandidates(date), date) }
                 } else resolveDay(candidates, date)
@@ -125,7 +130,7 @@ class RoomTaskRepository internal constructor(
             (task.stoppedFrom == null || date < task.stoppedFrom)) { "该日期不在重复系列的活动范围" }
         require(dao.dayState(taskId, date)?.completed != true) { "已完成记录受保护" }
         val old = dao.exception(taskId, date)
-        if (exceptionOverride(old != null, old?.deleted, old?.occurrenceMode) == mode) return@withTransaction false
+        if (occurrenceOverride(old != null, old?.deleted, old?.occurrenceMode) == mode) return@withTransaction false
         val value = (old ?: TaskExceptionEntity(taskId, date, updatedAt = 0)).copy(
             deleted = mode == OccurrenceOverride.SKIP, occurrenceMode = mode.name, updatedAt = clock.millis())
         if (mode == OccurrenceOverride.FOLLOW_RULE && value.titleOverride == null && value.noteOverride == null &&
@@ -143,7 +148,7 @@ class RoomTaskRepository internal constructor(
     }
 
     private fun exceptionValue(row: TaskExceptionEntity?): JSONObject? = row?.let {
-        JSONObject().put("mode", exceptionOverride(true, it.deleted, it.occurrenceMode).name)
+        JSONObject().put("mode", occurrenceOverride(true, it.deleted, it.occurrenceMode).name)
             .put("title", it.titleOverride ?: JSONObject.NULL).put("note", it.noteOverride ?: JSONObject.NULL)
             .put("timeOverridden", it.timeOverridden).put("minute", it.scheduledMinuteOverride ?: JSONObject.NULL)
             .put("priority", it.priorityOverride?.name ?: JSONObject.NULL)
@@ -190,11 +195,12 @@ class RoomTaskRepository internal constructor(
         val ex=dao.exception(id,date)
         val version=dao.version(id,date)
         val rule=version?.toDomain()?:dao.rule(id)?.toDomain()
-        val today = LocalDate.now(clock)
-        val calendar = if (date >= today && rule?.frequency?.usesCalendar == true) classification(date) else null
-        val context = OccurrenceContext(task.startDate, version?.effectiveFrom ?: task.startDate, task.stoppedFrom,
-            exceptionOverride(ex != null, ex?.deleted, ex?.occurrenceMode), dao.dayState(id, date)?.completed == true)
-        return RecurrenceEngine.qualification(context, rule, date, today, calendar) == OccurrenceQualification.MATCH
+        val zone = clock.zone
+        val today = clock.instant().atZone(zone).toLocalDate()
+        val calendar = if (date >= today && rule?.frequency?.usesCalendar == true) calendarDecision(date) else null
+        return occurrenceDecision(task, date, today, zone, rule, version?.effectiveFrom ?: task.startDate,
+            occurrenceOverride(ex != null, ex?.deleted, ex?.occurrenceMode), ex != null,
+            dao.dayState(id, date)?.completed == true, calendar).qualification == OccurrenceQualification.MATCH
     }
 
     private fun requireCalendarWriteSupport(rule: RecurrenceRule?) {
@@ -322,6 +328,22 @@ class RoomTaskRepository internal constructor(
         CompletionResult.APPLIED
     }
 
+    override suspend fun completeFromDecision(taskId: String, date: LocalDate, expectedCompleted: Boolean,
+        expectedRevision: Long, target: Boolean, stamp: String, today: () -> LocalDate): CompletionResult =
+        database.withTransaction {
+            if (date != today()) return@withTransaction CompletionResult.EXPIRED
+            if (dao.task(taskId) == null) return@withTransaction CompletionResult.MISSING
+            val row = dao.getDayCandidates(date).firstOrNull { it.task.id == taskId }
+                ?: return@withTransaction CompletionResult.MISSING
+            val fresh = resolveDay(listOf(row), date).singleOrNull() ?: return@withTransaction CompletionResult.STALE
+            if (fresh.decisionStamp != stamp || fresh.qualification != OccurrenceQualification.MATCH ||
+                fresh.stateRevision != expectedRevision || fresh.completed != expectedCompleted || target == expectedCompleted)
+                return@withTransaction CompletionResult.STALE
+            if (date != today()) return@withTransaction CompletionResult.EXPIRED
+            writeCompletion(taskId, date, target)
+            CompletionResult.APPLIED
+        }
+
     private suspend fun writeCompletion(taskId: String, date: LocalDate, completed: Boolean) {
         val actual = dao.dayState(taskId, date)?.completed ?: false
         if (actual == completed) return
@@ -334,7 +356,9 @@ class RoomTaskRepository internal constructor(
             database.calendarDao().saveCompleted(com.dailyflow.app.calendar.CompletedOccurrenceSnapshot(taskId,date,
                 row.titleOverride?:task.title,row.noteOverride?:task.note,
                 if(row.timeOverridden==true)row.scheduledMinuteOverride else task.scheduledMinute,
-                (row.priorityOverride?:task.priority).ordinal,at,at,"CAPTURED",database.calendarDao().day(date)?.datasetId))
+                (row.priorityOverride?:task.priority).ordinal,at,at,"CAPTURED",
+                if (row.rule?.frequency?.usesCalendar == true && date >= LocalDate.now(clock))
+                    calendarDecision(date).verifiedStoredDatasetId else database.calendarDao().day(date)?.datasetId))
             dao.saveDayState(TaskDayStateEntity(taskId, date, true, at))
         }
         else dao.deleteDayState(taskId, date)
