@@ -11,8 +11,8 @@ android {
         applicationId = "com.dailyflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-foundation"
+        versionCode = 2
+        versionName = "0.2.0-core-ui"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }
@@ -25,6 +25,8 @@ ksp { arg("room.schemaLocation", "$projectDir/schemas") }
 tasks.withType<Test>().configureEach {
     maxHeapSize = "1536m"
     maxParallelForks = 1
+    forkEvery = 1L // Isolate Robolectric/Compose global loopers between test classes.
+    testLogging { events("failed"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL; showStandardStreams = providers.gradleProperty("verboseUiTests").isPresent }
     systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
     providers.gradleProperty("robolectricDependencyDir").orNull?.let {
         systemProperty("robolectric.offline", "true")
@@ -47,6 +49,10 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("androidx.test:core:1.6.1")
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }
 
 // Keep processor transitive libraries aligned with the pinned toolchain.

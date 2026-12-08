@@ -1,38 +1,39 @@
-# 当前结果（2026-10-27）
+# DailyFlow Phase 2C 自动测试记录
 
-Phase 1 真机验证由用户主动豁免，A—J 全部跳过、不记通过。Phase 2 基础模型主机测试：45 passed / 0 failed / 0 skipped；最终 Debug APK 已编译。完整 UI、模拟器、红米真机、跨版本迁移未执行。
+2026-10-27，Asia/Hong_Kong。最终：76 tests，0 failures，0 errors，0 skipped；Debug APK 构建成功。开发侧完成，不代表独立审计或设备验收通过。
 
-详见 [Phase 2 本轮报告](phase2-foundation-report.md) 与 evidence/phase2/test-summary.json。下面为保留的历史报告，不能当作当前阶段状态。
+| 测试类 | 数量 | 范围 |
+| --- | ---: | --- |
+| RoomTaskRepositoryTest（原有） | 21 | CRUD、事务、每日状态、例外、重开持久化 |
+| RecurrenceEngineTest（原有） | 19 | 规则、日期边界 |
+| DailyViewModelTest（原有） | 3 | 每日状态、错误传播 |
+| FoundationActivityTest（原有） | 2 | Activity 与 Room 接线 |
+| MetadataRepositoryTest（新增） | 8 | 时间、优先级、单次覆盖、日期移动、校验、v1→v2 带数据迁移 |
+| TaskInteractionViewModelTest（新增） | 12 | 校验、取消、保存失败重试、范围、跨时区日历、加载失败重试 |
+| TaskUiDatabaseIntegrationTest（新增） | 4 | 实际 VM→Room→Flow 刷新、单次修改/删除、取消 |
+| CoreComposeInteractionTest（新增） | 7 | 实际 UI 节点输入/点击：创建、放弃草稿、单次编辑、日历取消、删除、完成撤销、整系列删除 |
+| 合计 | 76 | 全部通过，无跳过 |
 
----
+原有 45 项测试源文件和 schema v1 哈希保持不变：evidence/phase2c/baseline-verification.json。
 
-# DailyFlow Phase 0 测试报告
+## 实际执行
 
-日期：2026-10-26（北京时间）。本轮测试对象是环境与 REA，不是 DailyFlow 功能。
+本机 JDK 21、Gradle 8.9、AGP 8.7.3、Kotlin 2.0.21、SDK 35，离线运行。构建脚本校验源码后使用英文路径镜像，规避中文路径兼容问题。
 
-| 测试类别 | 已执行结果 |
-| --- | --- |
-| REA 官方 JADX 配置诊断 | 已执行，最终退出码 0、healthy=true |
-| REA CLI 真实 APK 分析 | 已执行，公开 ApiDemos 6.0.18，包名与类数验证通过 |
-| REA MCP 端到端集成 | 已执行，207 工具发现与五项 Android 分析操作通过；输入固定哈希通过 |
-| JDK / Gradle / ADB 启动检查 | 已执行，有真实版本或模块输出 |
-| .gitignore 防误提交检查 | 已执行，五种敏感 / 参考文件均被排除，报告文件不被排除 |
-| Android 单元测试 | 未执行；尚无业务工程 |
-| Room 数据库测试 | 未执行；尚无数据库 |
-| Compose UI 测试 | 未执行；尚无 UI |
-| 模拟器测试 | 未执行；没有模拟器 |
-| 红米 K80 Pro 真机测试 | 未执行；设备未连接 |
+~~~text
+node scripts/build-local.mjs :app:testDebugUnitTest :app:assembleDebug -ProbolectricDependencyDir=[LOCAL_PATH]
+~~~
 
-T01—T16 均未执行。公开测试 APK 的静态分析成功不代表目标 APK 已验证，
-也不代表 DailyFlow 的持久化、重复任务、提醒或迁移已经实现。
+最终日志 evidence/phase2c/11-isolated-host-regression.log：BUILD SUCCESSFUL in 50s。JUnit 原始 XML 位于 junit-results/；汇总 test-summary.json；构建源码快照 source-snapshot.json，均位于同一 evidence/phase2c 目录。
 
-已连接的桌面 MCP 初始 Android Provider 不可用；本轮使用显式配置的独立 MCP 子进程通过测试。
-详见 环境报告 及 evidence/phase0/mcp-smoke.json。
+## 失败与修复记录
 
-## Phase 1 恢复验证（2026-10-26）
+初期存在 Compose 控件名称、测试依赖版本和测试扩展导入错误，已修复。Compose 单用例通过后，整组曾在 Robolectric 等待 UI 空闲时超时；保留 08/10 与 checkpoint 日志。显式 PAUSED looper 后仍需按测试类分离 JVM；最终全量运行通过，没有删除或跳过失败用例，原有测试未改写。
 
-现有静态核验脚本实际复跑，14/14 通过，退出码 0。原文件和研究副本 SHA-256 均为 cb7e6869b19c583ead3aad80f3d237ade7e08ac0b5308e174e26b570b0520076。没有重新反编译，既有签名与 CRC 结果仅核对原始记录。
+Compose 主机测试使用真实应用 UI 与 Room 数据库；native SQLite 在宿主机运行，不等于 Android 模拟器或真机。不能证明实际软键盘、手势、绘制、OEM 行为和系统进程恢复正确。
 
-ADB devices -l 退出码 0，设备列表为空。A—J 真机测试全部未执行，无新增 E1。Android 单元/数据库/UI、模拟器及 DailyFlow T01—T16 仍未执行。
+## 未执行
 
-详见 逆向分析报告、[本轮静态结果](evidence/phase1/static-validation.json) 和 [恢复记录](evidence/phase1/recovery.json)。Phase 1 最终验收未通过，Phase 2 暂停。
+SDK 无 emulator；没有 Android 模拟器、仪器化 UI 或红米真机结果。没有使用 ADB。未进行性能、可访问性扫描、多字体/大小屏和视觉截图回归。日历选择提交、时间输入边界的端到端 UI 覆盖仍待扩展；已有日历 UTC/跨时区检查与取消 UI 测试。进程终止后恢复未保存草稿未实现。
+
+APK 包名、版本、API、签名、权限校验通过，证据为 evidence/phase2c/apk-*.txt。

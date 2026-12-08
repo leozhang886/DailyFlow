@@ -8,5 +8,8 @@ interface TaskRepository {
     suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule? = null): String
     suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope)
     suspend fun delete(taskId: String, date: LocalDate, scope: EditScope)
+    suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = null
+    suspend fun createTask(draft: TaskDraft): String = throw UnsupportedOperationException("Draft creation unavailable")
+    suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope): Unit = throw UnsupportedOperationException("Draft editing unavailable")
     suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean)
 }

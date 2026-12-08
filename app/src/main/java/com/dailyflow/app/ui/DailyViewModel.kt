@@ -3,8 +3,7 @@ package com.dailyflow.app.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.dailyflow.app.domain.TaskOccurrence
-import com.dailyflow.app.domain.TaskRepository
+import com.dailyflow.app.domain.*
 import java.time.Clock
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
@@ -12,15 +11,21 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null)
+data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null, val loading: Boolean = false, val readFailed: Boolean = false)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = Clock.systemDefaultZone()) : ViewModel() {
     private val selected = MutableStateFlow(LocalDate.now(clock))
     private val actionError = MutableStateFlow<String?>(null)
-    private val dayData = selected.flatMapLatest { date ->
+    private val refresh = MutableStateFlow(0)
+    private val mutableInteraction = MutableStateFlow(TaskInteractionState())
+    val interaction: StateFlow<TaskInteractionState> = mutableInteraction.asStateFlow()
+    private val pending = MutableStateFlow<Set<String>>(emptySet())
+    val completionPending: StateFlow<Set<String>> = pending.asStateFlow()
+    private val dayData = combine(selected, refresh) { date, _ -> date }.flatMapLatest { date ->
         repository.observeDay(date).map { DayUiState(date, it) }
-            .catch { emit(DayUiState(date, error = "无法读取本地任务")) }
+            .onStart { emit(DayUiState(date, loading = true)) }
+            .catch { emit(DayUiState(date, error = "无法读取本地任务", readFailed = true)) }
     }
     val state: StateFlow<DayUiState> = combine(dayData, actionError) { data, error -> data.copy(error = error ?: data.error) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value))
@@ -29,11 +34,141 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     fun today() = selectDate(LocalDate.now(clock))
     fun previousDay() = selectDate(selected.value.minusDays(1))
     fun nextDay() = selectDate(selected.value.plusDays(1))
-    fun setCompleted(task: TaskOccurrence, completed: Boolean) {
+    fun dismissActionError() { actionError.value = null }
+    fun retryDay() { actionError.value = null; refresh.value += 1 }
+    fun clearMessage() { mutableInteraction.value = interaction.value.copy(message = null) }
+    fun openDetails(task: TaskOccurrence) {
+        if (interaction.value.busy) return
+        mutableInteraction.value = TaskInteractionState(page = TaskPage.DETAILS, detail = task)
+    }
+    fun newTask() {
+        if (interaction.value.busy) return
+        mutableInteraction.value = TaskInteractionState(page = TaskPage.EDITOR, editor = EditorState(TaskDraft(date = selected.value)))
+    }
+    private fun changeDraft(change: (TaskDraft) -> TaskDraft) {
+        val current = interaction.value
+        if (current.busy) return
+        val editor = current.editor ?: return
+        mutableInteraction.value = current.copy(editor = editor.copy(draft = change(editor.draft), validationError = null), error = null)
+    }
+    fun setTitle(title: String) = changeDraft { it.copy(title = title) }
+    fun setNote(note: String) = changeDraft { it.copy(note = note) }
+    fun setTime(minute: Int?) = changeDraft { it.copy(scheduledMinute = minute) }
+    fun setPriority(priority: Priority) = changeDraft { it.copy(priority = priority) }
+    fun setEditorDate(date: LocalDate) {
+        if (interaction.value.editor?.dateLocked == true) return
+        changeDraft { it.copy(date = date) }
+    }
+    fun setNewRepeat(frequency: Frequency?) {
+        if (interaction.value.editor?.taskId != null) return
+        changeDraft { draft -> draft.copy(rule = frequency?.let {
+            RecurrenceRule(it, weekdays = if (it == Frequency.WEEKLY) setOf(draft.date.dayOfWeek) else emptySet())
+        }) }
+    }
+    fun toggleWeekday(day: java.time.DayOfWeek) {
+        if (interaction.value.editor?.taskId != null) return
+        val editor = interaction.value.editor ?: return
+        val rule = editor.draft.rule ?: return
+        if (rule.frequency != Frequency.WEEKLY) return
+        val days = if (day in rule.weekdays) rule.weekdays - day else rule.weekdays + day
+        if (days.isEmpty()) {
+            mutableInteraction.value = interaction.value.copy(editor = editor.copy(validationError = "每周至少选择一天")); return
+        }
+        changeDraft { it.copy(rule = rule.copy(weekdays = days)) }
+    }
+    fun requestEdit(task: TaskOccurrence) {
+        if (interaction.value.busy) return
+        if (task.recurring) mutableInteraction.value = interaction.value.copy(editPrompt = ScopePrompt(task), error = null)
+        else loadEditor(task, EditScope.SINGLE)
+    }
+    fun selectEditScope(scope: EditScope) {
+        val prompt = interaction.value.editPrompt ?: return
+        mutableInteraction.value = interaction.value.copy(editPrompt = prompt.copy(scope = scope))
+    }
+    fun confirmEditScope() {
+        val prompt = interaction.value.editPrompt ?: return
+        loadEditor(prompt.task, prompt.scope)
+    }
+    fun dismissEditScope() { if (!interaction.value.busy) mutableInteraction.value = interaction.value.copy(editPrompt = null) }
+    private fun loadEditor(task: TaskOccurrence, scope: EditScope) {
+        mutableInteraction.value = interaction.value.copy(busy = true, editPrompt = null, error = null)
         viewModelScope.launch {
-            try { repository.setCompleted(task.taskId, task.date, completed); actionError.value = null }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { actionError.value = "保存失败，请重试" }
+            try {
+                val draft = requireNotNull(repository.loadDraft(task.taskId, task.date, scope)) { "任务不存在" }
+                mutableInteraction.value = interaction.value.copy(page = TaskPage.EDITOR, busy = false,
+                    editor = EditorState(draft, taskId = task.taskId, occurrenceDate = task.date, scope = scope))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "无法打开任务，请返回清单后重试") }
+        }
+    }
+    fun saveEditor() {
+        val current = interaction.value
+        val editor = current.editor ?: return
+        if (current.busy) return
+        try { editor.draft.validate() }
+        catch (invalid: IllegalArgumentException) {
+            mutableInteraction.value = current.copy(editor = editor.copy(validationError = invalid.message)); return
+        }
+        mutableInteraction.value = current.copy(busy = true, error = null)
+        viewModelScope.launch {
+            try {
+                if (editor.taskId == null) repository.createTask(editor.draft)
+                else repository.updateTask(editor.taskId, requireNotNull(editor.occurrenceDate), editor.draft, editor.scope)
+                selectDate(if (editor.dateLocked) requireNotNull(editor.occurrenceDate) else editor.draft.date)
+                mutableInteraction.value = TaskInteractionState(message = if (editor.taskId == null) "已创建任务" else "已保存修改")
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "保存失败，内容已保留，请重试") }
+        }
+    }
+    fun requestDelete(task: TaskOccurrence) {
+        if (!interaction.value.busy) mutableInteraction.value = interaction.value.copy(deletePrompt = ScopePrompt(task), error = null)
+    }
+    fun selectDeleteScope(scope: EditScope) {
+        val prompt = interaction.value.deletePrompt ?: return
+        mutableInteraction.value = interaction.value.copy(deletePrompt = prompt.copy(scope = scope))
+    }
+    fun dismissDelete() { if (!interaction.value.busy) mutableInteraction.value = interaction.value.copy(deletePrompt = null) }
+    fun confirmDelete() {
+        val current = interaction.value
+        val prompt = current.deletePrompt ?: return
+        if (current.busy) return
+        mutableInteraction.value = current.copy(busy = true, error = null)
+        viewModelScope.launch {
+            try {
+                repository.delete(prompt.task.taskId, prompt.task.date, if (prompt.task.recurring) prompt.scope else EditScope.SINGLE)
+                mutableInteraction.value = TaskInteractionState(message = "已删除任务")
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "删除失败，请重试") }
+        }
+    }
+    fun requestBack() {
+        val current = interaction.value
+        if (current.busy) return
+        when {
+            current.deletePrompt != null -> dismissDelete()
+            current.editPrompt != null -> dismissEditScope()
+            current.page == TaskPage.EDITOR && current.editor?.dirty == true -> mutableInteraction.value = current.copy(discardPrompt = true)
+            current.page == TaskPage.EDITOR -> discardEditor()
+            else -> mutableInteraction.value = TaskInteractionState()
+        }
+    }
+    fun stayInEditor() { mutableInteraction.value = interaction.value.copy(discardPrompt = false) }
+    fun discardEditor() {
+        val current = interaction.value
+        mutableInteraction.value = if (current.editor?.taskId != null && current.detail != null)
+            TaskInteractionState(page = TaskPage.DETAILS, detail = current.detail) else TaskInteractionState()
+    }
+    fun setCompleted(task: TaskOccurrence, completed: Boolean) {
+        val key = task.taskId + ":" + task.date
+        if (key in pending.value || interaction.value.busy) return
+        pending.value = pending.value + key
+        viewModelScope.launch {
+            try {
+                repository.setCompleted(task.taskId, task.date, completed); actionError.value = null
+                mutableInteraction.value = interaction.value.copy(message = if (completed) "已完成" else "已撤销完成", error = null)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { actionError.value = "保存失败，请重试"; mutableInteraction.value = interaction.value.copy(error = "保存失败，请重试") }
+            finally { pending.value = pending.value - key }
         }
     }
     class Factory(private val repository: TaskRepository) : ViewModelProvider.Factory {

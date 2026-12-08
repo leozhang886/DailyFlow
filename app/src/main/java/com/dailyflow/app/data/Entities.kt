@@ -1,6 +1,7 @@
 package com.dailyflow.app.data
 
 import androidx.room.*
+import com.dailyflow.app.domain.Priority
 import com.dailyflow.app.domain.Frequency
 import com.dailyflow.app.domain.RecurrenceRule
 import java.time.DayOfWeek
@@ -21,6 +22,8 @@ data class TaskEntity(
     val sortOrder: Long = 0,
     val createdAt: Long,
     val updatedAt: Long,
+    val scheduledMinute: Int? = null,
+    @ColumnInfo(defaultValue = "0") val priority: Priority = Priority.NORMAL,
 )
 
 @Entity(tableName = "recurrence_rules", foreignKeys = [ForeignKey(
@@ -56,9 +59,14 @@ data class TaskExceptionEntity(
     val titleOverride: String? = null,
     val noteOverride: String? = null,
     val updatedAt: Long,
+    val scheduledMinuteOverride: Int? = null,
+    @ColumnInfo(defaultValue = "0") val timeOverridden: Boolean = false,
+    val priorityOverride: Priority? = null,
 )
 
 class RoomConverters {
+    @TypeConverter fun priorityToInt(value: Priority?): Int? = value?.ordinal
+    @TypeConverter fun intToPriority(value: Int?): Priority? = value?.let { Priority.entries[it] }
     @TypeConverter fun dateToLong(value: LocalDate?): Long? = value?.toEpochDay()
     @TypeConverter fun longToDate(value: Long?): LocalDate? = value?.let(LocalDate::ofEpochDay)
     @TypeConverter fun frequencyToString(value: Frequency?): String? = value?.name
@@ -72,4 +80,7 @@ data class DailyTaskRow(
     val exceptionId: String?,
     val titleOverride: String?,
     val noteOverride: String?,
+    val scheduledMinuteOverride: Int?,
+    val timeOverridden: Boolean?,
+    val priorityOverride: Priority?,
 )

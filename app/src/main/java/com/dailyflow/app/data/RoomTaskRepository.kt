@@ -15,20 +15,57 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
     override fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>> = dao.observeDayCandidates(date)
         .map { rows -> rows.filter { RecurrenceEngine.occursOn(it.task.startDate, it.rule?.toDomain(), date) }
             .map { row -> TaskOccurrence(row.task.id, date, row.titleOverride ?: row.task.title,
-                row.noteOverride ?: row.task.note, row.dayCompleted ?: false, row.rule != null, row.exceptionId != null) } }
+                row.noteOverride ?: row.task.note, row.dayCompleted ?: false, row.rule != null, row.exceptionId != null,
+                if (row.timeOverridden == true) row.scheduledMinuteOverride else row.task.scheduledMinute,
+                row.priorityOverride ?: row.task.priority, row.rule?.toDomain()) } }
         .distinctUntilChanged()
 
-    override suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule?): String {
-        val cleanTitle = title.trim()
-        validateContent(cleanTitle, note)
-        require(rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
+    override suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule?): String =
+        createTask(TaskDraft(title, note, date, rule = rule))
+
+    override suspend fun createTask(draft: TaskDraft): String {
+        draft.validate()
         val id = UUID.randomUUID().toString()
         database.withTransaction {
             val now = clock.millis()
-            dao.insertTask(TaskEntity(id, cleanTitle, note, date, createdAt = now, updatedAt = now))
-            if (rule != null) dao.insertRule(RecurrenceRuleEntity.from(id, rule))
+            dao.insertTask(TaskEntity(id, draft.title.trim(), draft.note, draft.date, createdAt = now, updatedAt = now,
+                scheduledMinute = draft.scheduledMinute, priority = draft.priority))
+            draft.rule?.let { dao.insertRule(RecurrenceRuleEntity.from(id, it)) }
         }
         return id
+    }
+
+    override suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = database.withTransaction {
+        val task = dao.task(taskId) ?: return@withTransaction null
+        requireOccurrence(taskId, date)
+        val rule = dao.rule(taskId)?.toDomain()
+        val single = scope == EditScope.SINGLE && rule != null
+        val exception = if (single) dao.exception(taskId, date) else null
+        TaskDraft(exception?.titleOverride ?: task.title, exception?.noteOverride ?: task.note,
+            if (single) date else task.startDate,
+            if (exception?.timeOverridden == true) exception.scheduledMinuteOverride else task.scheduledMinute,
+            exception?.priorityOverride ?: task.priority, rule)
+    }
+
+    override suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope) = database.withTransaction {
+        draft.validate()
+        requireOccurrence(taskId, occurrenceDate)
+        val task = requireNotNull(dao.task(taskId))
+        val rule = dao.rule(taskId)?.toDomain()
+        require(draft.rule == rule) { "本阶段不修改既有重复规则" }
+        if (rule != null) require(draft.date == if (scope == EditScope.SINGLE) occurrenceDate else task.startDate) { "重复任务日期在本阶段保持固定" }
+        if (rule != null && scope == EditScope.SINGLE) {
+            dao.saveException(TaskExceptionEntity(taskId, occurrenceDate, titleOverride = draft.title.trim(), noteOverride = draft.note,
+                updatedAt = clock.millis(), scheduledMinuteOverride = draft.scheduledMinute, timeOverridden = true, priorityOverride = draft.priority))
+        } else {
+            val oldState = if (rule == null && draft.date != task.startDate) dao.dayState(taskId, task.startDate) else null
+            dao.updateTask(task.copy(title = draft.title.trim(), note = draft.note, startDate = draft.date,
+                scheduledMinute = draft.scheduledMinute, priority = draft.priority, updatedAt = clock.millis()))
+            if (oldState != null) {
+                dao.deleteDayState(taskId, task.startDate)
+                dao.saveDayState(oldState.copy(date = draft.date, updatedAt = clock.millis()))
+            }
+        }
     }
 
     private suspend fun requireOccurrence(id: String, date: LocalDate) {
@@ -51,7 +88,9 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
         if (scope == EditScope.SERIES || dao.rule(taskId) == null) {
             dao.updateTask(task.copy(title = cleanTitle, note = note, updatedAt = clock.millis()))
         } else {
-            dao.saveException(TaskExceptionEntity(taskId, date, titleOverride = cleanTitle, noteOverride = note, updatedAt = clock.millis()))
+            val previous = dao.exception(taskId, date)
+            dao.saveException((previous ?: TaskExceptionEntity(taskId, date, updatedAt = clock.millis())).copy(
+                titleOverride = cleanTitle, noteOverride = note, updatedAt = clock.millis()))
         }
     }
 

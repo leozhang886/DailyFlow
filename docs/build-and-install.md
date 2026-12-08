@@ -1,4 +1,4 @@
-# 编译与安装（基础工程增量）
+# 编译与安装（Phase 2C）
 
 ## Android Studio
 
@@ -26,6 +26,10 @@ Wrapper 分发包的 SHA-256 已固定。Room schema 保存在 app/schemas/。�
 
 基础 APK 路径为 app/build/outputs/apk/debug/app-debug.apk。复制到安卓设备，手动打开 APK 并按系统提示安装即可。当前不自动连接或操作任何手机；不要求用户为开发验收执行安装。
 
-这是 Debug 基础工程包，不是完整任务管理版本，也不是 Release 发行包。当前界面提供日期前后切换、今天按钮、空状态和数据列表接线；尚无任务新建/编辑入口、日历选择器及系列范围交互。不要用它替代已有清单工具。真机安装和澎湃OS兼容性未经验证。
+当前为 0.2.0-core-ui Debug 开发包，包含新建、编辑、详情、日历、时间、优先级及删除范围交互；既有重复规则编辑留到 2D。模拟器、真机安装与澎湃OS兼容性未经验证。
+
+Room schema v1→v2 为增量迁移，主机测试验证旧任务、规则、完成状态、例外均保留。不要通过卸载旧版本来升级。新包与基础版使用相同 Debug 签名；实际设备覆盖安装未经实测。
+
+测试按类隔离 JVM（forkEvery=1，maxParallelForks=1），避免 Robolectric/Compose 全局主循环状态干扰。原始失败及最终通过日志均保留在 docs/evidence/phase2c/，没有跳过用例。
 
 Windows 中文路径可能导致 Gradle 测试类加载错误，本机脚本按 toolchain.local.json 使用英文路径工作副本，并校验源码哈希。源码 ZIP 在其他电脑上建议解压到英文路径；不需要复用本机缓存配置。

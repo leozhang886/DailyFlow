@@ -24,6 +24,7 @@ fun validateContent(title: String, note: String) {
 
 enum class Frequency { DAILY, WEEKLY }
 enum class EditScope { SINGLE, SERIES }
+enum class Priority { NORMAL, LOW, MEDIUM, HIGH }
 
 data class RecurrenceRule(
     val frequency: Frequency,
@@ -46,4 +47,23 @@ data class TaskOccurrence(
     val completed: Boolean,
     val recurring: Boolean,
     val overridden: Boolean,
+    val scheduledMinute: Int? = null,
+    val priority: Priority = Priority.NORMAL,
+    val recurrence: RecurrenceRule? = null,
 )
+
+/** UI write model. Time is display-only in 2C, not an alarm. */
+data class TaskDraft(
+    val title: String = "",
+    val note: String = "",
+    val date: LocalDate,
+    val scheduledMinute: Int? = null,
+    val priority: Priority = Priority.NORMAL,
+    val rule: RecurrenceRule? = null,
+) {
+    fun validate() {
+        validateContent(title.trim(), note)
+        require(scheduledMinute == null || scheduledMinute in 0..1439) { "时间无效" }
+        require(rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
+    }
+}

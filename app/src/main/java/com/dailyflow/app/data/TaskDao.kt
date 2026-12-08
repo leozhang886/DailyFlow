@@ -8,7 +8,8 @@ const val DAILY_QUERY = """
 SELECT t.*, r.taskId AS rule_taskId, r.frequency AS rule_frequency,
        r.interval AS rule_interval, r.weekdayMask AS rule_weekdayMask,
        r.untilDate AS rule_untilDate, s.completed AS dayCompleted,
-       e.taskId AS exceptionId, e.titleOverride, e.noteOverride
+       e.taskId AS exceptionId, e.titleOverride, e.noteOverride,
+       e.scheduledMinuteOverride, e.timeOverridden, e.priorityOverride
 FROM tasks t
 LEFT JOIN recurrence_rules r ON r.taskId = t.id
 LEFT JOIN task_day_states s ON s.taskId = t.id AND s.date = :date
@@ -26,6 +27,7 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE id = :id") suspend fun task(id: String): TaskEntity?
     @Query("SELECT * FROM recurrence_rules WHERE taskId = :id") suspend fun rule(id: String): RecurrenceRuleEntity?
     @Query("SELECT * FROM task_exceptions WHERE taskId = :id AND date = :date") suspend fun exception(id: String, date: LocalDate): TaskExceptionEntity?
+    @Query("SELECT * FROM task_day_states WHERE taskId = :id AND date = :date") suspend fun dayState(id: String, date: LocalDate): TaskDayStateEntity?
     @Insert suspend fun insertTask(task: TaskEntity)
     @Update suspend fun updateTask(task: TaskEntity)
     @Insert suspend fun insertRule(rule: RecurrenceRuleEntity)
