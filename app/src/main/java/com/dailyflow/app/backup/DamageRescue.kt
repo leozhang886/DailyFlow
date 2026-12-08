@@ -72,43 +72,133 @@ object DamageRescue {
         try {
             val directory = root(context); val request = readRequest(context); val id = request.getString("id"); requireBackup(id.matches(Regex("[0-9a-f]{32}")))
             val archiveName = request.getString("archive"); requireBackup(archiveName == "incoming-$id.dfbackup")
-            val archive = File(directory, archiveName); requireBackup(archive.isFile && BackupFormat.sha(archive) == request.getString("sha256"), "救援备份已损坏，原库保持不变")
+            val archive = File(directory, archiveName); requireBackup(DatabaseFileLifecycle.regular(archive) && BackupFormat.sha(archive) == request.getString("sha256"), "救援备份已损坏，原库保持不变")
             val names = (0 until request.getJSONArray("sourceNames").length()).map { request.getJSONArray("sourceNames").getString(it) }; requireBackup(names.isNotEmpty() && names.all(ActiveDatabase::validName))
             requireBackup(names.distinct()==names)
             names.sorted().forEach{leases.add(DatabaseLease.acquire(context,it))}
-            val originals = names.flatMap { name -> listOf("", "-wal", "-shm", "-journal").map { File(context.getDatabasePath(name).path + it) }.filter { it.isFile } }
-            requireBackup(originals.isNotEmpty()); val originalHashes = originals.associate { it.absolutePath to BackupFormat.sha(it) }
-            val totalBytes = originals.sumOf { it.length() }; requireBackup(totalBytes >= 0 && totalBytes < Long.MAX_VALUE / 3 && freeBytes() >= totalBytes * 2 + 96L * 1024 * 1024, "空间不足，原件未被覆盖，救援已停止")
-            val sealed = File(directory, "sealed-$id")
-            progress("正在封存数据库原件、WAL与SHM")
-            if (!request.has("sealed")) {
-                requireBackup(!sealed.exists() && sealed.mkdirs(), "已有未完成封存记录，请保留原件并重新选择备份")
-                val entries = JSONArray()
-                originals.forEach { source -> currentCoroutineContext().ensureActive(); fault("seal-copy"); val target = File(sealed, source.name); copyFile(source, target); entries.put(JSONObject().put("name", source.name).put("bytes", source.length()).put("sha256", originalHashes.getValue(source.absolutePath))) }
-                val pointer = File(context.filesDir, "active-data.json"); if (pointer.isFile) copyFile(pointer, File(sealed, "active-data.json"))
-                val sealManifest = File(sealed, "sealed-manifest.json"); sealManifest.writeText(JSONObject().put("format", 1).put("files", entries).toString(), Charsets.UTF_8); FileOutputStream(sealManifest, true).use { it.fd.sync() }
-                request.put("sealed", true); ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
+            val merge = request.has("mergeSourceDataSha256")
+            fun originalGroup() = names.flatMap { name -> DatabaseFileLifecycle.group(context.getDatabasePath(name)) }
+            val originals = originalGroup()
+            requireBackup(originals.isNotEmpty() && originals.all(DatabaseFileLifecycle::regular), "原件身份或文件类型未确认")
+            val originalHashes = originals.associate { it.absolutePath to BackupFormat.sha(it) }
+            fun requireUnchangedOriginals() {
+                val current = originalGroup()
+                requireBackup(current.map { it.absolutePath }.toSet() == originalHashes.keys &&
+                    current.all { DatabaseFileLifecycle.regular(it) && BackupFormat.sha(it) == originalHashes[it.absolutePath] },
+                    "原件或旁文件在检查后发生变化，未切换数据库")
             }
-            val seal = JSONObject(File(sealed, "sealed-manifest.json").readText(Charsets.UTF_8)).getJSONArray("files")
-            requireBackup((0 until seal.length()).map{seal.getJSONObject(it).getString("name")}.toSet()==originals.map{it.name}.toSet() && seal.length()==originals.size,"封存文件集合不完整，未继续恢复")
-            for (i in 0 until seal.length()) { val entry = seal.getJSONObject(i); val name = entry.getString("name"); requireBackup(name in originals.map { it.name }); requireBackup(BackupFormat.sha(File(sealed, name)) == entry.getString("sha256") && originalHashes[originals.single { it.name == name }.absolutePath] == entry.getString("sha256"), "原件或封存副本发生变化，已停止") }
+            fun requireExpectedSelection(target: String? = null) {
+                val selected = ActiveDatabase.selectedName(context)
+                requireBackup(selected == names.single() || selected == target,
+                    "活动数据库身份已变化，未切换数据库")
+            }
+            if (merge) {
+                requireBackup(names.size == 1, "合并恢复原库身份未确认")
+                requireExpectedSelection(request.optString("activationName").ifEmpty { null })
+                WalEvidence.checkedWal(context.getDatabasePath(names.single()))
+            }
+            val totalBytes = originals.sumOf { it.length() }; requireBackup(totalBytes >= 0 && totalBytes < Long.MAX_VALUE / 3 && freeBytes() >= totalBytes * 2 + 96L * 1024 * 1024, "空间不足，原件未被覆盖，救援已停止")
+            val baseline = JSONArray(originals.sortedBy { it.name }.map { file ->
+                JSONObject().put("name", file.name).put("bytes", file.length())
+                    .put("sha256", originalHashes.getValue(file.absolutePath))
+            })
+            if (request.has("sealBaseline")) {
+                requireBackup(request.getJSONArray("sealBaseline").toString() == baseline.toString(),
+                    "源文件组与中断前封存记录不同，原件和待恢复计划已保留")
+            }
+            val stablePrefix = "sealed-$id"
+            fun sealFolder(name: String): File {
+                requireBackup(name == stablePrefix || name.matches(Regex("${stablePrefix}-[0-9a-f]{32}")),
+                    "封存目录身份无效")
+                val folder = File(directory, name)
+                requireBackup(folder.canonicalFile == File(directory.canonicalFile, name), "封存目录路径无效")
+                return folder
+            }
+            var sealed = sealFolder(request.optString("sealDirectory", stablePrefix))
+            progress("正在封存数据库原件、WAL与SHM")
+            if (!request.optBoolean("sealed", false)) {
+                // Keep incomplete generations for diagnosis. All attempts share the same request ID and input.
+                if (DatabaseFileLifecycle.present(sealed)) sealed = sealFolder("$stablePrefix-${uuid()}")
+                requireBackup(DatabaseFileLifecycle.absent(sealed), "无法分配独立封存目录")
+                request.put("sealDirectory", sealed.name).put("sealBaseline", baseline)
+                ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
+                fault("before-seal-create")
+                requireBackup(sealed.mkdirs(), "无法创建封存目录")
+                for (source in originals) {
+                    currentCoroutineContext().ensureActive()
+                    fault("seal-copy")
+                    val target = File(sealed, source.name)
+                    val temporary = File(sealed, source.name + ".partial")
+                    requireBackup(DatabaseFileLifecycle.absent(temporary) && DatabaseFileLifecycle.absent(target))
+                    source.inputStream().use { input ->
+                        FileOutputStream(temporary).use { output -> input.copyTo(output, 16 * 1024); output.fd.sync() }
+                    }
+                    fault("seal-temporary-synced")
+                    requireBackup(BackupFormat.sha(temporary) == originalHashes.getValue(source.absolutePath) &&
+                        temporary.length() == source.length(), "临时封存文件校验失败")
+                    fault("seal-member-verified")
+                    requireBackup(temporary.renameTo(target), "已验证封存文件无法发布")
+                    fault("seal-member-published")
+                }
+                val pointer = File(context.filesDir, "active-data.json")
+                if (pointer.isFile) copyFile(pointer, File(sealed, "active-data.json"))
+                requireUnchangedOriginals()
+                val sealManifest = File(sealed, "sealed-manifest.json")
+                DatabaseFileLifecycle.write(sealManifest, JSONObject().put("format", 1).put("files", baseline))
+                fault("before-sealed-marker")
+                request.put("sealed", true).put("sealManifestSha256", BackupFormat.sha(sealManifest))
+                ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
+                fault("after-sealed-marker")
+            }
+            val manifest = File(sealed, "sealed-manifest.json")
+            val sealedMetadata = DatabaseFileLifecycle.read(manifest)
+            requireBackup(sealedMetadata.getInt("format") == 1)
+            if (request.has("sealManifestSha256")) {
+                requireBackup(BackupFormat.sha(manifest) == request.getString("sealManifestSha256"),
+                    "完整封存清单校验失败")
+            }
+            val seal = sealedMetadata.getJSONArray("files")
+            requireBackup((0 until seal.length()).map { seal.getJSONObject(it).getString("name") }.toSet() ==
+                originals.map { it.name }.toSet() && seal.length() == originals.size, "封存文件集合不完整，未继续恢复")
+            for (i in 0 until seal.length()) {
+                val entry = seal.getJSONObject(i)
+                val name = entry.getString("name")
+                val original = originals.single { it.name == name }
+                val copy = File(sealed, name)
+                requireBackup(DatabaseFileLifecycle.regular(copy) && copy.length() == entry.getLong("bytes") &&
+                    BackupFormat.sha(copy) == entry.getString("sha256") &&
+                    originalHashes[original.absolutePath] == entry.getString("sha256"), "原件或封存副本发生变化，已停止")
+            }
             val work = File(directory, "work-${uuid()}").apply { requireBackup(mkdirs()) }
             for (i in 0 until seal.length()) { val name = seal.getJSONObject(i).getString("name"); copyFile(File(sealed, name), File(work, name)) }
-            if(request.has("mergeSourceDataSha256")) {
-                requireBackup(names.size==1,"合并恢复原库身份未确认")
-                val name=names.single()
-                requireBackup(File(sealed,name+"-journal").let{!it.exists()||it.length()==0L},"回滚日志状态未确认，原件保留，合并恢复停止")
-                val imageName="dfcheck-${uuid()}.db"
-                val image=context.getDatabasePath(imageName)
-                WalEvidence.materialize(File(sealed,name),File(sealed,name+"-wal").takeIf{it.length()>0},image,freeBytes)
-                val source=DailyFlowDatabase.open(context,imageName)
-                val data=File(work,"verified-source.json")
-                try {BackupSchema.checkDatabase(source.openHelper.readableDatabase);BackupFormat.snapshot(source,data)} finally{source.close()}
-                requireBackup(BackupFormat.sha(data)==request.getString("mergeSourceDataSha256"),"原库与准备快照不一致，未切换；原件、快照和备份均已保留")
+            val provedImage = if (merge) {
+                val sealedMain = File(sealed, names.single())
+                val wal = WalEvidence.checkedWal(sealedMain)
+                val imageName = "dfcheck-${uuid()}.db"
+                val image = context.getDatabasePath(imageName)
+                WalEvidence.materialize(sealedMain, wal, image, freeBytes)
+                // Inspect only the independently materialized image. Never give SQLite the original SHM.
+                SQLiteDatabase.openDatabase(image.path, null, SQLiteDatabase.OPEN_READONLY, DatabaseErrorHandler {}).use { database ->
+                    requireBackup(database.version == 6, "恢复原库版本与准备阶段不一致")
+                    database.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use {
+                        requireBackup(it.moveToFirst() && it.getString(0) == com.dailyflow.app.data.SchemaContracts.currentIdentity &&
+                            !it.moveToNext(), "恢复原库Room身份不匹配")
+                    }
+                }
+                val source = DailyFlowDatabase.open(context, imageName)
+                val data = File(work, "verified-source.json")
+                try {
+                    BackupSchema.checkDatabase(source.openHelper.readableDatabase)
+                    BackupFormat.snapshot(source, data)
+                } finally { source.close() }
+                requireBackup(BackupFormat.sha(data) == request.getString("mergeSourceDataSha256"),
+                    "原库与准备快照不一致，未切换；原件、快照和备份均已保留")
                 fault("merge-source-verified")
-            }
+                File(work, "verified-source.db").also { copyFile(image, it) }
+            } else null
             progress("仅在工作副本进行完整性检查、数据页整理与可读记录提取")
-            val attempts = names.map { inspectCopy(File(work, it), work) }
+            val attempts = if (provedImage != null) listOf(inspectCopy(provedImage, work))
+                else names.map { inspectCopy(File(work, it), work) }
             val attemptFile = File(work, "inspection.json"); attemptFile.writeText(JSONArray(attempts.map { it.summary }).toString(), Charsets.UTF_8)
             val readable = attempts.sumOf { it.summary.getLong("readableRecords") }
             val coroutine = currentCoroutineContext()
@@ -159,19 +249,30 @@ object DamageRescue {
                 val actual = context.getDatabasePath(newName); FileOutputStream(actual, true).use { it.fd.sync() }
                 request.put("activationName", newName).put("activationSha256", BackupFormat.sha(actual)); ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
             } else requireBackup(BackupFormat.sha(context.getDatabasePath(newName)) == request.getString("activationSha256"), "已生成的新库发生变化，已停止切换")
-            originalHashes.forEach { (path, hash) -> requireBackup(File(path).isFile && BackupFormat.sha(File(path)) == hash, "原件发生变化，已停止切换") }
+            leases.add(DatabaseLease.acquire(context, newName))
+            requireUnchangedOriginals()
             progress("新库已验证，正在切换活动库；原件继续保留")
             fault("before-activation")
-            val currentFiles=names.flatMap{name->listOf("","-wal","-shm","-journal").map{File(context.getDatabasePath(name).path+it)}.filter{it.isFile}}.map{it.absolutePath}.toSet()
-            requireBackup(currentFiles==originalHashes.keys,"原件文件集合发生变化，未切换数据库")
-            originalHashes.forEach { (path, hash) -> requireBackup(File(path).isFile && BackupFormat.sha(File(path)) == hash, "原件发生变化，已停止切换") }
-            val conflictSha=ConflictPreservation.install(context,newName,decoded.conflicts)
-            ActiveDatabase.activate(context, newName,conflictSha)
+            val conflictSha = ConflictPreservation.install(context, newName, decoded.conflicts)
+            fault("before-pointer-write")
+            // Source and target leases and the operation lease span this check and publication.
+            requireExpectedSelection(newName)
+            WalEvidence.checkedWal(context.getDatabasePath(names.single()))
+            val target = context.getDatabasePath(newName)
+            requireBackup(DatabaseFileLifecycle.regular(target) &&
+                DatabaseFileLifecycle.suffixes.drop(1).all { DatabaseFileLifecycle.absent(File(target.path + it)) } &&
+                BackupFormat.sha(target) == request.getString("activationSha256"), "新库或旁文件在验证后变化，未切换")
+            requireBackup(DatabaseFileLifecycle.regular(archive) && BackupFormat.sha(archive) == request.getString("sha256"),
+                "恢复输入在验证后变化，未切换")
+            requireUnchangedOriginals()
+            ActiveDatabase.activate(context, newName, conflictSha)
             if(request.has("mergeSourceDataSha256"))names.forEach{ActiveDatabase.retire(context,it,newName)}
             fault("after-activation")
             val receipt = JSONObject().put("format", 1).put("activatedDatabase", newName).put("tasks", decoded.manifest.counts.getValue("tasks")).put("originalFiles", originals.size).put("readableRecords", readable).put("originalHashesUnchanged", true)
             ActiveDatabase.writeAtomic(AtomicFile(File(directory, "completed-$id.json")), receipt.toString().toByteArray(Charsets.UTF_8))
+            fault("before-request-cleanup")
             requestFile(context).delete() // Only the operation marker; all originals, seals, inputs and work copies remain.
+            requireBackup(!ActiveDatabase.rescuePending(context), "恢复完成凭据已写入，待恢复标记尚未清理")
             RescueResult(originals.size, readable, decoded.manifest.counts.getValue("tasks"), newName)
         } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (e: Exception) {
             if (BackupDiskSpace.isFull(e)) throw StorageSpaceFailure("空间不足，救援未完成。原件和恢复计划已保留，释放空间后可以重试。")

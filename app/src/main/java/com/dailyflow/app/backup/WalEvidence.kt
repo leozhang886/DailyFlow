@@ -19,6 +19,23 @@ internal object WalEvidence {
             for (i in 0 until length step 8) { a = (a + word(bytes,i,little) + b) and MASK; b = (b + word(bytes,i+4,little) + a) and MASK }
         }
     }
+    /** A SHM is derived state. Only an independently verified WAL may justify ignoring it. */
+    fun checkedWal(main: File): File? {
+        val wal = File(main.path + "-wal")
+        val shm = File(main.path + "-shm")
+        val journal = File(main.path + "-journal")
+        val members = listOf(main, wal, shm, journal)
+        requireBackup(members.all { DatabaseFileLifecycle.absent(it) || DatabaseFileLifecycle.regular(it) },
+            "数据库文件类型或可读性未确认")
+        requireBackup(DatabaseFileLifecycle.regular(main), "主数据库缺失")
+        val walPresent = DatabaseFileLifecycle.regular(wal)
+        val shmPresent = DatabaseFileLifecycle.regular(shm)
+        requireBackup(!shmPresent || walPresent, "SHM存在但WAL缺失")
+        requireBackup(!walPresent || wal.length() >= 32L, "WAL文件头为空或不完整")
+        requireBackup(journal.length() == 0L, "存在未确认的回滚日志")
+        return wal.takeIf { walPresent }
+    }
+
     fun materialize(main: File, wal: File?, image: File, available: () -> Long): Result {
         val header = ByteArray(100)
         main.inputStream().use { input -> requireBackup(input.read(header) == header.size) }

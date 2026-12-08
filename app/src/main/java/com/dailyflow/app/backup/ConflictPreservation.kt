@@ -37,8 +37,15 @@ internal object ConflictPreservation {
         if (bundle == null) return null
         validate(bundle)
         val target = store(context, name); target.parentFile!!.mkdirs()
-        if (target.exists()) requireBackup(BackupFormat.sha(target) == BackupFormat.sha(bundle), "已有冲突仓与新库不一致")
-        else bundle.inputStream().use { BackupFormat.copyBounded(it, target, MAX_BUNDLE) }
+        if (DatabaseFileLifecycle.present(target)) requireBackup(DatabaseFileLifecycle.regular(target) && BackupFormat.sha(target) == BackupFormat.sha(bundle), "已有冲突仓与新库不一致")
+        else {
+            // A process exit during the copy must not publish a partial active archive.
+            val partial = File.createTempFile("conflict-install-", ".partial", target.parentFile)
+            bundle.inputStream().use { BackupFormat.copyBounded(it, partial, MAX_BUNDLE) }
+            FileOutputStream(partial, true).use { it.fd.sync() }
+            requireBackup(BackupFormat.sha(partial) == BackupFormat.sha(bundle), "冲突仓副本校验失败")
+            requireBackup(DatabaseFileLifecycle.absent(target) && partial.renameTo(target), "冲突仓无法安全发布")
+        }
         requireBackup(BackupFormat.sha(target) == BackupFormat.sha(bundle))
         return BackupFormat.sha(target)
     }
@@ -124,14 +131,127 @@ internal object ConflictPreservation {
             }
             return result
         }
+        private data class Pending(val scope: String, val reason: String, val current: JSONObject, val incoming: JSONObject)
+        private data class LogicalConflict(
+            val scope: String, val reason: String, val incomingSource: String,
+            val currentContent: String?, val incomingContent: String?
+        )
+        private data class SourceContent(
+            val rowsByScope: Map<String, String>,
+            val datasetYears: Map<String, String>
+        )
+        private val proposed = mutableListOf<Pending>()
+
         fun conflict(scope: String, reason: String, current: JSONObject, incoming: JSONObject) {
-            val identity="$scope\n$reason\n$current\n$incoming".byteInputStream().use(BackupFormat::digest)
-            records.putIfAbsent(identity,JSONObject().put("id",identity).put("scope",scope).put("reason",reason)
-                .put("createdAt",now.toString()).put("state","UNRESOLVED").put("policy","CURRENT_ACTIVE_INCOMING_ISOLATED")
-                .put("current",current).put("incoming",incoming))
+            requireBackup(proposed.size < 10000, "冲突条目超过安全上限")
+            proposed.add(Pending(scope, reason, current, incoming))
         }
+
+        /** Only business rows addressed by a conflict participate in its logical identity. */
+        private fun sourceContent(source: JSONObject, scopes: Set<String>): SourceContent {
+            val data = blobs.getValue(source.getString("data"))
+            val manifest = BackupFormat.readManifest(blobs.getValue(source.getString("manifest")))
+            val grouped = mutableMapOf<String, MutableList<ByteArray>>()
+            val datasetYears = mutableMapOf<String, String>()
+            val yearFingerprintsNeeded = scopes.any { it.startsWith("calendar_years:") }
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            BackupFormat.readRows(data, manifest) { table, row ->
+                val scope = when (table.name) {
+                    "categories" -> "categories:${row[0]}"
+                    "calendar_datasets" -> {
+                        if (yearFingerprintsNeeded) datasetYears[row[0] as String] = "${row[1]}:${row[2]}"
+                        "calendar_datasets:${row[0]}"
+                    }
+                    "calendar_days" -> "calendar_datasets:${row[0]}"
+                    "calendar_years" -> "year:${row[0]}:${row[1]}"
+                    "reminder_deliveries" -> "tasks:${row[0]}"
+                    "reminder_alarm" -> null
+                    else -> "tasks:${row[0]}"
+                }
+                fun collect(key: String) {
+                    val fields = row.filterIndexed { i, _ ->
+                        val column = table.columns[i].name
+                        !(table.name == "tasks" && column == "stateRevision" ||
+                            table.name == "calendar_years" && column in setOf("revision", "pendingSyncRevision"))
+                    }
+                    val bytes = JSONArray(listOf(table.name, JSONArray(fields.map { it ?: JSONObject.NULL })))
+                        .toString().toByteArray(Charsets.UTF_8)
+                    grouped.getOrPut(key) { mutableListOf() }.add(digest.digest(bytes))
+                }
+                if (scope != null && (scope in scopes || table.name == "calendar_years" && yearFingerprintsNeeded)) collect(scope)
+                if (table.name == "reminder_deliveries") {
+                    val delivery = "reminder_deliveries:${row[0]}:${row[1]}"
+                    if (delivery in scopes) collect(delivery)
+                }
+            }
+            val fingerprints = grouped.mapValues { (_, hashes) ->
+                hashes.sortWith { a, b ->
+                    var order = 0
+                    for (i in a.indices) {
+                        order = a[i].compareTo(b[i])
+                        if (order != 0) break
+                    }
+                    order
+                }
+                for (hash in hashes) digest.update(hash)
+                digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            return SourceContent(fingerprints, datasetYears)
+        }
+
+        private fun appendNewConflicts() {
+            if (proposed.isEmpty()) return
+            val known = records.values.map { record ->
+                Pending(record.getString("scope"), record.getString("reason"),
+                    record.getJSONObject("current"), record.getJSONObject("incoming"))
+            }
+            val requested = mutableMapOf<String, MutableSet<String>>()
+            for (item in known + proposed) {
+                val scope = if (item.scope.startsWith("calendar_days:"))
+                    "calendar_datasets:${item.scope.substringAfter(':')}" else item.scope
+                for (side in listOf(item.current, item.incoming))
+                    requested.getOrPut(side.getString("data")) { mutableSetOf() }.add(scope)
+            }
+            val sourceCache = mutableMapOf<String, SourceContent>()
+            fun content(side: JSONObject): SourceContent {
+                val data = side.getString("data")
+                // The bundle validator already checks that each manifest binds the raw data.
+                return sourceCache.getOrPut(data) { sourceContent(side, requested.getValue(data)) }
+            }
+            fun key(item: Pending): LogicalConflict {
+                val left = content(item.current)
+                val right = content(item.incoming)
+                val scope = item.scope
+                val supported = listOf("tasks:", "categories:", "calendar_datasets:", "calendar_days:",
+                    "calendar_years:", "reminder_deliveries:").any { scope.startsWith(it) }
+                val key = when {
+                    scope.startsWith("calendar_years:") ->
+                        right.datasetYears[scope.substringAfter(':')]?.let { "year:$it" }
+                    scope.startsWith("calendar_days:") -> "calendar_datasets:${scope.substringAfter(':')}"
+                    supported -> scope
+                    else -> null
+                }
+                // Unknown legacy scopes keep exact raw identity and are never collapsed by an empty projection.
+                val current = if (key == null) item.current.getString("data") else left.rowsByScope[key]
+                val incoming = if (key == null) item.incoming.getString("data") else right.rowsByScope[key]
+                return LogicalConflict(scope, item.reason, item.incoming.getString("data"), current, incoming)
+            }
+            val seen = known.mapTo(mutableSetOf()) { key(it) }
+            for (item in proposed) {
+                if (!seen.add(key(item))) continue
+                val identity = JSONArray(listOf(item.scope, item.reason, item.current, item.incoming))
+                    .toString().byteInputStream().use(BackupFormat::digest)
+                val record = JSONObject().put("id", identity).put("scope", item.scope).put("reason", item.reason)
+                    .put("createdAt", now.toString()).put("state", "UNRESOLVED")
+                    .put("policy", "CURRENT_ACTIVE_INCOMING_ISOLATED")
+                    .put("current", item.current).put("incoming", item.incoming)
+                requireBackup(records.putIfAbsent(identity, record) == null, "冲突档案身份不一致")
+            }
+        }
+
         fun finish(target: File): File? {
-            if(records.isEmpty())return null
+            appendNewConflicts()
+            if (records.isEmpty()) return null
             requireBackup(records.size<=10000)
             val used=records.values.flatMap {r-> listOf("current","incoming").flatMap {side->val s=r.getJSONObject(side);listOf(s.getString("data"),s.getString("manifest"))}}.toSet()
             ZipOutputStream(target.outputStream().buffered()).use {zip ->

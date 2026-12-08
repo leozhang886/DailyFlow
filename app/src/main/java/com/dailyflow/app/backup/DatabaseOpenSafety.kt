@@ -148,13 +148,11 @@ internal object DatabaseOpenSafety {
             ActiveDatabase.writeAtomic(AtomicFile(manifest),JSONObject().put("format",1).put("files",entries).toString().toByteArray(Charsets.UTF_8))
             FileOutputStream(File(directory,"seal.sha256")).use{it.write(BackupFormat.sha(manifest).toByteArray(Charsets.US_ASCII));it.fd.sync()}
             step="SEALED_VERIFIED";state(step);fault("after-seal")
-            requireBackup(main.isFile,"主数据库缺失")
-            requireBackup(!File(main.path+"-shm").isFile || File(main.path+"-wal").isFile,"SHM存在但WAL缺失")
-            requireBackup(File(main.path+"-journal").length()==0L,"存在未确认的回滚日志")
+            val sealedMain = File(directory, main.name)
+            val wal = WalEvidence.checkedWal(sealedMain)
             step="VALIDATING_COPY";state(step)
             image=File.createTempFile("dfguard-",".db",context.cacheDir).apply{requireBackup(delete())}
-            val wal=File(directory,main.name+"-wal").takeIf{it.isFile}
-            val result=WalEvidence.materialize(File(directory,main.name),wal,image!!,available)
+            val result=WalEvidence.materialize(sealedMain,wal,image!!,available)
             fault("before-copy-check")
             val proof = JSONObject().put("imageSha256", BackupFormat.sha(image!!))
                 .put("manifestSha256", BackupFormat.sha(manifest))
