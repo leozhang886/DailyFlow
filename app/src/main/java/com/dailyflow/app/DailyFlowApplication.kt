@@ -42,5 +42,6 @@ class DailyFlowApplication : Application() {
         com.dailyflow.app.calendar.CalendarRepository(database, ReminderDeviceClock(), context = this,
             afterCommit = { com.dailyflow.app.calendar.CalendarSync.request(this) }, reminderCoordinator = reminders.engine)
     }
+    val taskOrder by lazy { com.dailyflow.app.data.TaskOrderPreference(this) { WidgetUpdates.request(this) } }
     val widgetStates by lazy { com.dailyflow.app.widget.WidgetStateStore(this) }
 }

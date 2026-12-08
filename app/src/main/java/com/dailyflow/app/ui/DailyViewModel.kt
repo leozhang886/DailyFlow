@@ -24,7 +24,9 @@ data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emp
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle()) : ViewModel() {
+class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle(),
+    private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+) : ViewModel() {
     val calendarRuleEditingEnabled get() = repository.calendarRuleEditingEnabled
     private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
     private val actionError = MutableStateFlow<String?>(null)
@@ -33,7 +35,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         query = saved.get<String>("listQuery").orEmpty().take(4000),
         completion = runCatching { CompletionFilter.valueOf(saved.get<String>("listCompletion").orEmpty()) }.getOrDefault(CompletionFilter.ALL),
         priority = runCatching { Priority.valueOf(saved.get<String>("listPriority").orEmpty()).organizedPriority() }.getOrNull(),
-        sort = runCatching { TaskSort.valueOf(saved.get<String>("listSort").orEmpty()) }.getOrDefault(TaskSort.MANUAL)))
+        sort = taskOrder?.sort?.value ?: runCatching { TaskSort.valueOf(saved.get<String>("listSort").orEmpty()) }.getOrDefault(TaskSort.MANUAL)))
     private val ordering = MutableStateFlow(false)
     private val restoredEditor = DraftStateCodec.decodeEditor(saved["editorDraft"])
     private val mutableInteraction = MutableStateFlow(restoredEditor?.let { TaskInteractionState(page=TaskPage.EDITOR,editor=it,message="已恢复未保存的任务草稿") } ?: TaskInteractionState())
@@ -53,6 +55,16 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value, loading = true))
 
     init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
+    init {
+        if (taskOrder != null) {
+            if (taskOrder.sort.value == null && saved.get<String>("listSort") != null) taskOrder.set(options.value.sort)
+            viewModelScope.launch {
+                taskOrder.sort.collect { sort ->
+                    if (sort != null && sort != options.value.sort) setOptions(options.value.copy(sort = sort))
+                }
+            }
+        }
+    }
     fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date; saved["selectedDate"]=date.toString() }
     fun today() = selectDate(LocalDate.now(clock))
     fun previousDay() = selectDate(selected.value.minusDays(1))
@@ -67,7 +79,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     fun setSearchQuery(value: String) = setOptions(options.value.copy(query = value.take(4000)))
     fun setCompletionFilter(value: CompletionFilter) = setOptions(options.value.copy(completion = value))
     fun setPriorityFilter(value: Priority?) = setOptions(options.value.copy(priority = value?.organizedPriority()))
-    fun setSort(value: TaskSort) = setOptions(options.value.copy(sort = value))
+    fun setSort(value: TaskSort) {
+        taskOrder?.set(value)
+        setOptions(options.value.copy(sort = value))
+    }
     fun clearListCriteria() = setOptions(TaskListOptions(sort = options.value.sort))
     fun moveTask(task: TaskOccurrence, neighbour: TaskOccurrence) {
         if (ordering.value || interaction.value.busy || options.value.sort != TaskSort.MANUAL || options.value.hasCriteria ||
@@ -285,16 +300,18 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             finally { pending.value = pending.value - key }
         }
     }
-    class Factory(private val repository: TaskRepository) : ViewModelProvider.Factory {
+    class Factory(private val repository: TaskRepository,
+        private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>,extras: CreationExtras): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() }) as T
+            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() },taskOrder=taskOrder) as T
         }
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository) as T
+            return DailyViewModel(repository,taskOrder=taskOrder) as T
         }
     }
 }

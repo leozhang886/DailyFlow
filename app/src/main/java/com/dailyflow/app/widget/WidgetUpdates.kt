@@ -44,7 +44,10 @@ object WidgetUpdates {
         (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         // Resolve bound receiver IDs directly; do not depend on Glance's provider-name cache.
         val ids = placedIds(context)
-        refreshWidgetInstances(ids, update)
+        refreshWidgetInstances(ids) { id ->
+            update(id)
+            WidgetTaskCollection.invalidate(context, glanceId = id)
+        }
         if (ids.isNotEmpty()) scheduleBoundary(context)
     }
     private fun boundaryIntent(context: Context) = PendingIntent.getBroadcast(context, 7301,

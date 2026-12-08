@@ -18,8 +18,8 @@ data class WidgetSnapshot(val date: LocalDate, val tasks: List<TaskOccurrence> =
 data class WidgetCommand(val taskId: String, val date: LocalDate, val expected: Boolean, val revision: Long,
     val target: Boolean, val decisionStamp: String? = null)
 internal fun TaskOccurrence.widgetCommand() = WidgetCommand(taskId, date, completed, stateRevision, !completed, decisionStamp)
-internal fun widgetSnapshot(date: LocalDate, day: DecisionDay) = WidgetSnapshot(
-    date, organizeTasks(day.tasks.filter { it.qualification == OccurrenceQualification.MATCH }, TaskListOptions()),
+internal fun widgetSnapshot(date: LocalDate, day: DecisionDay, sort: TaskSort = TaskSort.MANUAL) = WidgetSnapshot(
+    date, organizeTasks(day.tasks.filter { it.qualification == OccurrenceQualification.MATCH }, TaskListOptions(sort = sort)),
     pendingCalendarCount = day.tasks.count { it.qualification == OccurrenceQualification.PENDING }, calendar = day.calendar,
 )
 enum class WidgetActionResult { APPLIED, STALE, EXPIRED, MISSING, FAILED }

@@ -13,6 +13,27 @@ import kotlinx.coroutines.*
 /** All identity fields are in data, not extras; a row moving never retargets an older PendingIntent. */
 object WidgetClickIntents {
     const val COMPLETE = "com.dailyflow.app.WIDGET_COMPLETE_SNAPSHOT"
+    private const val COMPLETE_ROW = "com.dailyflow.app.WIDGET_COMPLETE_ROW"
+    private const val ROW_IDENTITY = "dailyflow.widget.rowIdentity"
+
+    private fun templateUri(id: Int) = Uri.Builder().scheme("dailyflow").authority("widget-row")
+        .appendPath(id.toString()).build()
+
+    internal fun rowTemplate(context: Context, id: Int): Intent = Intent(context, WidgetClickReceiver::class.java)
+        .setAction(COMPLETE_ROW).setPackage(context.packageName).setData(templateUri(id))
+
+    internal fun rowFillIn(context: Context, id: Int, task: TaskOccurrence): Intent =
+        Intent().putExtra(ROW_IDENTITY, intent(context, id, task).dataString)
+
+    internal fun decodeRow(context: Context, request: Intent): Pair<Int, WidgetCommand>? {
+        if (request.action != COMPLETE_ROW || request.component != ComponentName(context, WidgetClickReceiver::class.java) ||
+            request.`package` != context.packageName) return null
+        val id = request.data?.lastPathSegment?.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        if (request.data != templateUri(id)) return null
+        val proof = request.getStringExtra(ROW_IDENTITY)?.takeIf { it.length <= 1024 } ?: return null
+        val canonical = Intent(request).setAction(COMPLETE).setData(Uri.parse(proof))
+        return decode(context, canonical)?.takeIf { it.first == id && it.second.decisionStamp != null }
+    }
     fun intent(context: Context, widgetId: Int, task: TaskOccurrence) = intent(context, widgetId,
         task.widgetCommand())
     internal fun intent(context: Context, widgetId: Int, command: WidgetCommand): Intent {
@@ -42,9 +63,12 @@ object WidgetClickIntents {
 
 class WidgetClickReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val (id, command) = WidgetClickIntents.decode(context,intent) ?: return
-        // INVALID_APPWIDGET_ID is used by GlanceRemoteViews outside a Launcher; the private receiver
-        // is still protected by the OS and only the immutable app-created capability can invoke it.
+        val decoded = try {
+            WidgetClickIntents.decode(context,intent) ?: WidgetClickIntents.decodeRow(context, intent)
+        } catch (_: RuntimeException) { null }
+        val (id, command) = decoded ?: return
+        // The collection template is bound to an existing instance. The legacy immutable
+        // format remains supported so installed widgets can refresh during an upgrade.
         if (!WidgetClickIntents.belongsToProvider(context,id)) return
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {

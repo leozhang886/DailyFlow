@@ -44,10 +44,10 @@ class WidgetStateStore(private val app: DailyFlowApplication) {
                 else -> null
             }
             if (attention != null) flowOf(WidgetSnapshot(day, attention = attention))
-            else app.repository.observeDecisionDay(day).map { tasks ->
+            else combine(app.repository.observeDecisionDay(day), app.taskOrder.sort) { tasks, sort ->
                 if (ActiveDatabase.rescuePending(app) || DatabaseOpenSafety.currentBlocked(app))
                     WidgetSnapshot(day, attention = WidgetAttention.RECOVERY_REQUIRED)
-                else widgetSnapshot(day, tasks)
+                else widgetSnapshot(day, tasks, sort ?: com.dailyflow.app.domain.TaskSort.MANUAL)
             }
         })
     }.catch { e ->
