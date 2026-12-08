@@ -35,7 +35,7 @@ internal val LocalOpenDataSettings = staticCompositionLocalOf<() -> Unit> { {} }
 data class BackupScreenState(val busy:Boolean=false,val phase:String="",val records:Long=0,val cancellable:Boolean=true,
     val preview:ImportPreview?=null,val currentCounts:Map<String,Long>?=null,val unreadable:Boolean=false,
     val receipt:BackupReceipt?=null,val result:ImportResult?=null,val error:String?=null,val message:String?=null,
-    val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false,val syncOutcome:com.dailyflow.app.reminders.ReminderSyncOutcome?=null,
+    val retainedInputs: List<File> = emptyList(), val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false,val syncOutcome:com.dailyflow.app.reminders.ReminderSyncOutcome?=null,
     val restoreSyncPending:Boolean=false,val syncRecoveryRequired:Boolean=false)
 
 internal data class StorageScreenState(val report: StorageReport? = null, val loading: Boolean = false, val message: String? = null)
@@ -86,7 +86,10 @@ class BackupViewModel(private val manager:BackupManager):ViewModel() {
         }
     }
     init { refreshRecent();observeSynchronization() }
-    private fun refreshRecent(){viewModelScope.launch{val files=withContext(Dispatchers.IO){manager.recentSnapshots()};mutable.update{it.copy(snapshots=files)}}}
+    private fun refreshRecent() = viewModelScope.launch {
+        val (snapshots, inputs) = withContext(Dispatchers.IO) { manager.recentSnapshots() to manager.retainedInputs() }
+        mutable.update { it.copy(snapshots = snapshots, retainedInputs = inputs) }
+    }
     private fun progress(p:BackupProgress){mutable.update{it.copy(phase=p.stage,records=p.records,cancellable=p.cancellable)}}
     private fun launch(block:suspend()->Unit){
         val old=mutable.value;if(old.busy||!mutable.compareAndSet(old,old.copy(busy=true,error=null,message=null,receipt=null,result=null,phase="正在准备",cancellable=true)))return
@@ -109,7 +112,7 @@ class BackupViewModel(private val manager:BackupManager):ViewModel() {
         mutable.update { it.copy(preview=preview,currentCounts=counts,unreadable=counts==null,message=message) }
     }
     fun preview(uri:Uri) = preparePreview("文件完整性与数据关联校验通过，请选择操作方式") { manager.preview(uri,::progress) }
-    fun previewInternal(file:File) = preparePreview("内部快照校验通过") { manager.previewInternal(file,::progress) }
+    fun previewInternal(file:File) = preparePreview("内部备份校验通过") { manager.previewInternal(file,::progress) }
     fun export(uri:Uri)=launch {val receipt=manager.export(uri,::progress);mutable.update{it.copy(receipt=receipt,message="备份已写入，目标文件读回校验通过")}}
     fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据合并已提交。")}} }
     fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据库已恢复，恢复前快照已验证保留。")}}}
@@ -177,6 +180,13 @@ fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,re
         HorizontalDivider();SectionTitle("恢复前快照","仅保存在应用内部，最近3份；损坏库封存原件不参与自动清理")
         if(state.snapshots.isEmpty())Text("暂无恢复前快照")
         state.snapshots.forEachIndexed{i,file->OutlinedButton(onClick={model.previewInternal(file)},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth()){Text("查看快照 ${i+1} · ${file.length()} 字节")}}
+        if (state.retainedInputs.isNotEmpty()) {
+            SectionTitle("保留的导入备份", "切换预览后仍可重新选择")
+            state.retainedInputs.forEachIndexed { index, file ->
+                OutlinedButton(onClick = { model.previewInternal(file) }, enabled = !state.busy && !state.rescueRequested,
+                    modifier = Modifier.fillMaxWidth()) { Text("查看保留的备份 ${index + 1} · ${file.length()} 字节") }
+            }
+        }
         OutlinedButton(onClick = { storageOpen = true }, modifier = Modifier.fillMaxWidth().testTag("storageOpen")) {
             Text("存储占用与保护记录")
         }

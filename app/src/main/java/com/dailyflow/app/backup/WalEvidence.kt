@@ -27,7 +27,7 @@ internal object WalEvidence {
         val pageSize = if (shortSize == 1) 65536 else shortSize
         requireBackup(pageSize in 512..65536 && pageSize and (pageSize-1) == 0 && main.length() % pageSize == 0L, "主库页边界无效")
         if (wal == null) {
-            requireBackup(available() >= main.length() + 8L*1024*1024, "验证副本空间不足")
+            BackupDiskSpace.requireAvailable(available(), main.length() + BackupDiskSpace.RESERVE)
             main.copyTo(image); return Result(0, main.length()/pageSize, pageSize)
         }
         requireBackup(wal.length() >= 32, "WAL文件头不完整")
@@ -53,7 +53,7 @@ internal object WalEvidence {
             // A torn/uncommitted or stale generation tail is deliberately blocked, never silently dropped.
             requireBackup(count == 0L || committed == count, "WAL尾部未能确认完整提交，需要人工处理")
             val size = pages * pageSize
-            requireBackup(available() >= maxOf(size,main.length()) + 8L*1024*1024, "验证副本空间不足")
+            BackupDiskSpace.requireAvailable(available(), maxOf(size, main.length()) + BackupDiskSpace.RESERVE)
             main.copyTo(image)
             RandomAccessFile(image,"rw").use { target ->
                 target.setLength(size); source.seek(32)

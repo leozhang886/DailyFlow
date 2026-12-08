@@ -63,6 +63,8 @@ class Fix2StateRecoveryTest {
   manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE},fault={if(it==failAt)throw IOException("synthetic private restore failure")})
  }
  @Before fun setup(){compose.runOnUiThread{resources.track(compose.activity)};runBlocking{
+  // Let MainActivity finish opening the default database before starting this fixture.
+  app.database.taskDao().taskCount()
   db=DailyFlowDatabase.open(app,"fix2-page.db");db.taskDao().insertTask(TaskEntity("a","synthetic original task","sensitive fixture note",day,createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0));wire();engine.reconcile();calls.set(0)
  }}
  private fun render(){compose.runOnUiThread{

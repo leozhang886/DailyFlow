@@ -19,6 +19,9 @@ internal object DatabaseFileLifecycle {
     fun requireHeld(context: Context, lease: DatabaseLease) = lease.requireHeld(context, OPERATION_LOCK)
     fun root(context: Context) = File(context.filesDir, "database-lifecycle")
     fun group(main: File) = suffixes.map { File(main.path + it) }.filter(::present)
+    fun absent(file: File) = Files.notExists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+    fun groupAbsent(main: File) = suffixes.all { absent(File(main.path + it)) }
+
     fun present(file: File) = Files.exists(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
 
     fun regular(file: File): Boolean = file.isFile &&

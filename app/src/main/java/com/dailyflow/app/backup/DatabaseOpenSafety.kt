@@ -3,7 +3,6 @@ package com.dailyflow.app.backup
 import android.content.Context
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
-import android.os.storage.StorageManager
 import android.util.AtomicFile
 import com.dailyflow.app.DailyFlowApplication
 import java.io.File
@@ -15,31 +14,100 @@ import org.json.JSONObject
 /** Immutable raw evidence is never opened by SQLite or automatically pruned. */
 internal object DatabaseOpenSafety {
     const val MESSAGE = "数据库可能存在未恢复数据，原件已保留，自动恢复未完成。请保留应用数据并进行救援处理。"
-    private val suffixes = listOf("", "-wal", "-shm", "-journal")
-    private val liveBlocks=java.util.concurrent.ConcurrentHashMap<String,Boolean>()
-    fun liveBlocked(identity:String):Boolean = liveBlocks[identity] == true
+    private val liveBlocks = java.util.concurrent.ConcurrentHashMap<String, String>()
+    fun liveBlocked(identity: String): Boolean = liveBlocks.containsKey(identity)
+    fun blockMessage(context: Context, name: String) = liveBlocks[DatabaseLease.key(context, name)] ?: MESSAGE
     private fun marker(context: Context,name: String) = AtomicFile(File(context.filesDir,"database-safety/blocked-${DatabaseLease.key(context,name)}.json"))
-    fun blocked(context: Context,name: String): Boolean { val key=DatabaseLease.key(context,name);val file=marker(context,name).baseFile;val result=liveBlocks[key]==true || file.exists() || File(file.path+".bak").exists();liveBlocks[key]=result;return result }
+    fun blocked(context: Context, name: String): Boolean {
+        val key = DatabaseLease.key(context, name)
+        if (liveBlocked(key)) return true
+        val file = marker(context, name).baseFile
+        if (listOf("", ".bak", ".new").all { DatabaseFileLifecycle.absent(File(file.path + it)) }) return false
+        val receipt = try { DatabaseFileLifecycle.read(file) } catch (_: Exception) { null }
+        // Restore the permanent blocker in memory for background work after a cold start.
+        // An in-progress or retryable preflight must never acquire that permanent latch.
+        if (receipt?.optString("state") == "FAILED_EVIDENCE_RETAINED") liveBlocks.putIfAbsent(key, MESSAGE)
+        return true
+    }
+
+    private fun retryRecord(context: Context, name: String): JSONObject? {
+        if (liveBlocked(DatabaseLease.key(context, name))) return null
+        return try {
+            DatabaseFileLifecycle.read(marker(context, name).baseFile).takeIf {
+                it.getInt("format") == 1 && it.getString("source") == name && when (it.getString("state")) {
+                    "RETRYABLE_SPACE", "VERIFYING_COPY" -> it.getString("code") in setOf("SEALING", "SEALED_VERIFIED", "VALIDATING_COPY")
+                    "RETRYABLE_CLOSE_SPACE" -> it.getString("code") == "NATIVE_CLOSE_SPACE"
+                    else -> false
+                }
+            }
+        } catch (_: Exception) { null }
+    }
+
+    fun permanentlyBlocked(context: Context, name: String) = blocked(context, name) && retryRecord(context, name) == null
+
+    private fun reportSpace(context: Context) {
+        (context.applicationContext as? DailyFlowApplication)?.reportDatabaseIssue(BackupDiskSpace.OPEN_MESSAGE)
+    }
     fun currentBlocked(context: Context): Boolean = try { blocked(context,ActiveDatabase.selectedName(context)) } catch (_: Exception) { true }
     private fun free(context: Context): Long {
-        val immediate=context.filesDir.usableSpace
-        return try { val storage=context.getSystemService(StorageManager::class.java);minOf(immediate,storage.getAllocatableBytes(storage.getUuidForPath(context.filesDir))) } catch (_: Exception) { immediate }
+        val immediate = context.filesDir.usableSpace
+        return try {
+            val manager = context.getSystemService(android.os.storage.StorageManager::class.java)
+            minOf(immediate, manager.getAllocatableBytes(manager.getUuidForPath(context.filesDir)))
+        } catch (_: Exception) { immediate }
     }
+
     fun block(context: Context,name: String,folder: File?,code: String) {
-        liveBlocks[DatabaseLease.key(context,name)]=true
+        liveBlocks[DatabaseLease.key(context, name)] = MESSAGE
         val record=JSONObject().put("format",1).put("state","FAILED_EVIDENCE_RETAINED").put("code",code)
         folder?.let { record.put("evidence",it.name) }
         try { ActiveDatabase.writeAtomic(marker(context,name),record.toString().toByteArray(Charsets.UTF_8)) } catch (_: Exception) { }
         (context.applicationContext as? DailyFlowApplication)?.reportDatabaseIssue(MESSAGE)
     }
+    fun deferAfterCloseSpace(context: Context, name: String, lease: DatabaseLease, seal: File?): Boolean {
+        lease.requireHeld(context, name)
+        if (blocked(context, name)) return false
+        val main = context.getDatabasePath(name)
+        val originals = DatabaseFileLifecycle.group(main)
+        if (main !in originals || !originals.all(DatabaseFileLifecycle::regular)) return false
+        val record = JSONObject().put("format", 1).put("state", "RETRYABLE_CLOSE_SPACE")
+            .put("source", name).put("code", "NATIVE_CLOSE_SPACE")
+            .put("originals", DatabaseFileLifecycle.inventory(originals))
+        seal?.let { record.put("evidence", it.name) }
+        DatabaseFileLifecycle.write(marker(context, name).baseFile, record)
+        // The old helper must retain its lease and must not attempt another checkpoint.
+        liveBlocks[DatabaseLease.key(context, name)] = BackupDiskSpace.CLOSE_MESSAGE
+        (context.applicationContext as? DailyFlowApplication)?.reportDatabaseIssue(BackupDiskSpace.CLOSE_MESSAGE)
+        return true
+    }
+
     fun verify(context: Context,name: String,lease: DatabaseLease,available: () -> Long = { free(context) },fault: (String)->Unit = {}): File? {
-        lease.requireHeld(context,name); requireBackup(!blocked(context,name),MESSAGE)
-        val main=context.getDatabasePath(name)
-        val originals=suffixes.map { File(main.path+it) }.filter { it.exists() }
-        if(originals.isEmpty())return null
-        requireBackup(originals.all { it.isFile },MESSAGE)
+        lease.requireHeld(context, name)
+        val retry = retryRecord(context, name)
+        requireBackup(!blocked(context, name) || retry != null && !liveBlocked(DatabaseLease.key(context, name)), MESSAGE)
+        val main = context.getDatabasePath(name)
+        val originals = DatabaseFileLifecycle.group(main)
+        if (retry != null) {
+            val exact = try {
+                originals.isNotEmpty() && originals.all(DatabaseFileLifecycle::regular) &&
+                    DatabaseFileLifecycle.inventory(originals).toString() == retry.getJSONArray("originals").toString()
+            } catch (_: Exception) { false }
+            if (!exact) {
+                block(context, name, null, "SPACE_RETRY_ORIGINAL_CHANGED")
+                throw BackupFailure(MESSAGE)
+            }
+        }
+        if (originals.isEmpty()) return null
+        requireBackup(originals.all(DatabaseFileLifecycle::regular), MESSAGE)
+        val inventory = DatabaseFileLifecycle.inventory(originals)
         val directory=File(context.filesDir,"data-rescue/preflight-${UUID.randomUUID().toString().replace("-","")}")
-        requireBackup(directory.mkdirs(),MESSAGE)
+        if (!directory.mkdirs()) {
+            if (available() < BackupDiskSpace.preflightRequired(originals)) {
+                reportSpace(context)
+                throw StorageSpaceFailure()
+            }
+            throw BackupFailure(MESSAGE)
+        }
         var image:File?=null
         val createdAt = System.currentTimeMillis()
         fun state(value:String,code:String="",counts:JSONObject?=null,reason:String?=null, proof:JSONObject?=null) {
@@ -49,13 +117,20 @@ internal object DatabaseOpenSafety {
             reason?.let{json.put("reason",it)}
             ActiveDatabase.writeAtomic(AtomicFile(File(directory,"status.json")),json.toString().toByteArray(Charsets.UTF_8))
         }
-        fun files()=suffixes.map { File(main.path+it) }.filter { it.exists() }.map{it.name}.toSet()
-        var step="SEALING"
+        fun files() = DatabaseFileLifecycle.group(main).map { it.name }.toSet()
+        var step = "SEALING"
+        fun retryable(state: String) = JSONObject().put("format", 1).put("state", state).put("source", name)
+            .put("code", step).put("evidence", directory.name).put("originals", inventory)
         try {
-            ActiveDatabase.writeAtomic(marker(context,name),JSONObject().put("state","SEALING").put("evidence",directory.name).toString().toByteArray(Charsets.UTF_8));state(step)
-            val names=originals.map{it.name}.toSet();val hashes=originals.associate{it.name to BackupFormat.sha(it)};val lengths=originals.associate{it.name to it.length()}
-            val bytes=lengths.values.fold(0L){a,b->requireBackup(b>=0 && a<=Long.MAX_VALUE-b);a+b}
-            requireBackup(bytes<Long.MAX_VALUE/3 && available()>=bytes*2+8L*1024*1024,"封存空间不足")
+            // An interrupted proof can be restarted on the identical originals. This marker
+            // is cleared only at the boundary before the first native open.
+            DatabaseFileLifecycle.write(marker(context, name).baseFile, retryable("VERIFYING_COPY"))
+            state(step)
+            val entriesAtStart = (0 until inventory.length()).map { inventory.getJSONObject(it) }
+            val names = entriesAtStart.map { it.getString("name") }.toSet()
+            val hashes = entriesAtStart.associate { it.getString("name") to it.getString("sha256") }
+            val lengths = entriesAtStart.associate { it.getString("name") to it.getLong("bytes") }
+            BackupDiskSpace.requireAvailable(available(), BackupDiskSpace.preflightRequired(originals))
             val entries=JSONArray()
             for(source in originals) {
                 fault("seal-copy");val target=File(directory,source.name)
@@ -103,10 +178,26 @@ internal object DatabaseOpenSafety {
             fault("before-native-open");unchanged()
             state("VALIDATED_FOR_OPEN","WAL_FRAMES_${result.frames}",counts,proof=proof)
             marker(context,name).delete() // Only the provisional blocker. The immutable evidence is retained.
-            liveBlocks[DatabaseLease.key(context,name)]=false
+            val markerFile = marker(context, name).baseFile
+            requireBackup(listOf("", ".bak", ".new").all { DatabaseFileLifecycle.absent(File(markerFile.path + it)) }, MESSAGE)
+            liveBlocks.remove(DatabaseLease.key(context,name))
             return directory
         } catch(e:Exception) {
             try{state("FAILED_EVIDENCE_RETAINED",step,reason=(e as? BackupFailure)?.explanation ?: e.javaClass.simpleName)}catch(_:Exception){}
+            // All operations above use read-only original streams. Only a typed capacity failure
+            // with an unchanged original group may be retried, from a new full preflight.
+            val unchanged = try {
+                DatabaseFileLifecycle.inventory(DatabaseFileLifecycle.group(main)).toString() == inventory.toString()
+            } catch (_: Exception) { false }
+            if (BackupDiskSpace.isFull(e) && unchanged) {
+                try {
+                    DatabaseFileLifecycle.write(marker(context, name).baseFile, retryable("RETRYABLE_SPACE"))
+                } catch (_: Exception) { /* A full disk may prevent updating the provisional record. */ }
+                if (!blocked(context, name) || retryRecord(context, name) != null) {
+                    reportSpace(context)
+                    throw StorageSpaceFailure()
+                }
+            }
             block(context,name,directory,step);throw BackupFailure(MESSAGE)
         } finally {
             image?.let{copy->listOf("","-wal","-shm","-journal").forEach{File(copy.path+it).delete()}}

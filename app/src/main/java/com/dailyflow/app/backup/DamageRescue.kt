@@ -133,7 +133,10 @@ object DamageRescue {
             ActiveDatabase.writeAtomic(AtomicFile(File(directory, "completed-$id.json")), receipt.toString().toByteArray(Charsets.UTF_8))
             requestFile(context).delete() // Only the operation marker; all originals, seals, inputs and work copies remain.
             RescueResult(originals.size, readable, decoded.manifest.counts.getValue("tasks"), newName)
-        } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (_: Exception) { throw BackupFailure("救援未能验证完成，原件与封存资料已保留；未以空库替代") }
+        } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (e: Exception) {
+            if (BackupDiskSpace.isFull(e)) throw StorageSpaceFailure("空间不足，救援未完成。原件和恢复计划已保留，释放空间后可以重试。")
+            throw BackupFailure("救援未能验证完成，原件与封存资料已保留；未以空库替代")
+        }
         finally { leases.asReversed().forEach{it.close()} }
     }
     private data class Inspection(val summary: JSONObject, val guards: File?, val alarm: ReminderAlarmEntity?)

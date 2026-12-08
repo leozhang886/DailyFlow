@@ -14,6 +14,10 @@ class DailyFlowApplication : Application() {
     private val databaseIssueMutable = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val databaseIssue: kotlinx.coroutines.flow.StateFlow<String?> = databaseIssueMutable
     internal fun reportDatabaseIssue(message:String) { databaseIssueMutable.value=message }
+    internal suspend fun retryDatabaseOpen() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        database.openHelper.readableDatabase
+        databaseIssueMutable.compareAndSet(com.dailyflow.app.backup.BackupDiskSpace.OPEN_MESSAGE, null)
+    }
     private val databaseHandle = lazy { DailyFlowDatabase.open(this) }
     val database: DailyFlowDatabase get() { check(!ActiveDatabase.rescuePending(this)) { "数据库已进入安全救援流程" }; return databaseHandle.value }
     val databaseWasInitialized: Boolean get() = databaseHandle.isInitialized()

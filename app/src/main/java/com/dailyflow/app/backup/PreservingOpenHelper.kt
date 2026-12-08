@@ -80,8 +80,19 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                 val normal = name != null && seal != null && native?.let {
                     DatabaseFileLifecycle.healthy(configuration.context, name, it)
                 } == true
-                try { delegate.close() } catch(e:Exception) {
-                    configuration.name?.takeIf(ActiveDatabase::validName)?.let{DatabaseOpenSafety.block(configuration.context,it,sealed,"NATIVE_CLOSE_FAILED")};throw e
+                try {
+                    if (name != null && ActiveDatabase.validName(name) && native != null) fault("before-native-close")
+                    delegate.close()
+                } catch (e: Exception) {
+                    if (name != null && ActiveDatabase.validName(name)) {
+                        val deferred = if (native != null && BackupDiskSpace.isFull(e)) {
+                            try {
+                                DatabaseOpenSafety.deferAfterCloseSpace(configuration.context, name, checkNotNull(lease), sealed)
+                            } catch (_: Exception) { false }
+                        } else false
+                        if (!deferred) DatabaseOpenSafety.block(configuration.context, name, sealed, "NATIVE_CLOSE_FAILED")
+                    }
+                    throw e
                 }
                 if (normal) try { SealRetention.closed(checkNotNull(seal)) } catch (_: Exception) { }
                 lease?.close();lease=null;checked=false;native=null;sealed=null

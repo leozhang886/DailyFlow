@@ -32,6 +32,8 @@ class SyncResultUiTest {
     private var fail=false;private var queued=false;private val jobs=mutableSetOf<String>()
     private val day=LocalDate.of(2030,1,1);private val clock=Clock.fixed(Instant.parse("2030-01-01T07:00:00Z"),ZoneOffset.UTC)
     @Before fun setup()=runBlocking {
+        // Let MainActivity finish opening the default database before starting this fixture.
+        app.database.taskDao().taskCount()
         db=Room.inMemoryDatabaseBuilder(app,DailyFlowDatabase::class.java).build()
         db.taskDao().insertTask(TaskEntity("a","a","fixture",day,createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0))
         val scheduler=object:ReminderScheduler{override fun cancel(alarm:ReminderAlarmEntity){};override fun schedule(alarm:ReminderAlarmEntity,atMillis:Long):String{if(fail)throw IOException("synthetic");return "EXACT"}}

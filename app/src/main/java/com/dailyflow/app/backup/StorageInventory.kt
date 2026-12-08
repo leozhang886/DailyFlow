@@ -13,12 +13,13 @@ internal data class StorageGroup(val category: StorageClass, val bytes: Long, va
 internal data class StorageCleanup(val completedAt: Long, val bytes: Long, val resumed: Boolean)
 internal data class StorageReport(
     val groups: List<StorageGroup>, val freeBytes: Long, val complete: Boolean,
-    val lastCleanup: StorageCleanup?, val operationLocked: Boolean = false
+    val lastCleanup: StorageCleanup?, val operationLocked: Boolean = false,
+    val preflightRequiredBytes: Long = BackupDiskSpace.RESERVE
 ) {
-    val lowSpace get() = freeBytes < 8L * 1024 * 1024
+    val lowSpace get() = freeBytes < preflightRequiredBytes
 
     fun diagnostics(): JSONObject = JSONObject().put("format", 1).put("freeBytes", freeBytes)
-        .put("complete", complete).put("operationLocked", operationLocked)
+        .put("complete", complete).put("operationLocked", operationLocked).put("preflightRequiredBytes", preflightRequiredBytes)
         .put("groups", JSONArray(groups.groupBy { it.category to it.reason }.map { (key, rows) ->
             JSONObject().put("category", key.first.name).put("reason", key.second)
                 .put("count", rows.size).put("bytes", rows.sumOf { it.bytes })
@@ -175,12 +176,22 @@ internal object StorageInventory {
             }
             add(StorageClass.RECORDS, "DATABASE_SAFETY_RECORDS", children(File(context.filesDir, "database-safety")))
             val last = children(File(lifecycle, "cleanup")).mapNotNull(::cleanup).maxByOrNull { it.completedAt }
-            return StorageReport(groups.toList(), freeBytes, complete, last)
+            val required = selected?.let {
+                BackupDiskSpace.preflightRequired(DatabaseFileLifecycle.group(context.getDatabasePath(it)))
+            } ?: BackupDiskSpace.RESERVE
+            return StorageReport(groups.toList(), freeBytes, complete, last, preflightRequiredBytes = required)
         }
 
         private fun cleanup(file: File): StorageCleanup? = try {
             val receipt = DatabaseFileLifecycle.read(file)
-            if (receipt.optString("state") != "DELETED" || receipt.optString("type") !in setOf("STAGING", "PREFLIGHT")) null
+            val name = file.name.removeSuffix(".json")
+            val removed = when (receipt.optString("type")) {
+                "STAGING" -> StageFileLifecycle.directory(context, name) != null &&
+                    receipt.optString("database") == name && DatabaseFileLifecycle.groupAbsent(context.getDatabasePath(name))
+                "PREFLIGHT" -> SealRetention.retirementAbsent(File(context.filesDir, "data-rescue"), name)
+                else -> false
+            }
+            if (receipt.optString("state") != "DELETED" || !removed) null
             else {
                 val items = receipt.getJSONArray("files")
                 val total = (0 until items.length()).sumOf { items.getJSONObject(it).getLong("bytes") }

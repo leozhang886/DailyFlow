@@ -34,8 +34,7 @@ data class ImportPreview(val token: String, val manifest: BackupManifest, val by
 data class ImportResult(val added: Long, val existing: Long, val conflicts: Long, val skipped: Long, val failed: Long = 0,
     val conflictGroups: Long = 0, val explanations: List<String> = emptyList(), val safetyLedgerRetained: Long = 0, val synchronizationPending: Boolean = false, val syncOutcome:ReminderSyncOutcome?=null)
 data class BackupSynchronizationState(val outcome: ReminderSyncOutcome, val restorePending: Boolean = false, val recoveryRequired: Boolean = false)
-internal data class PreparedImport(val preview: ImportPreview, val archive: File, val unpacked: UnpackedBackup, val stage: DailyFlowDatabase, val files: StageFileLifecycle,
-    val originalStillVerifiable: () -> Boolean)
+internal data class PreparedImport(val preview: ImportPreview, val archive: File, val unpacked: UnpackedBackup, val stage: DailyFlowDatabase, val files: StageFileLifecycle)
 
 /** App-scoped operation mutex plus the existing reminder coordinator protect every commit. */
 class BackupManager(private val context: Context, private val liveDatabase: () -> DailyFlowDatabase,
@@ -45,20 +44,28 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     private val mutex = Mutex()
     val directory = File(context.filesDir, "data-backups").apply { mkdirs() }
     private val work = File(context.cacheDir, "backup-work/${id()}")
-    private val closedStages = mutableMapOf<String, () -> Boolean>()
+    private val closedStages = mutableMapOf<String, Boolean>()
     private var prepared: PreparedImport? = null
     private fun id() = UUID.randomUUID().toString().replace("-", "")
     private suspend fun <T> operation(block: suspend (DatabaseLease) -> T): T = withContext(Dispatchers.IO) { mutex.withLock {
         DatabaseFileLifecycle.acquire(context).use { lease ->
+            var spaceFailure = false
             try {
                 requireBackup(work.isDirectory || work.mkdirs())
                 block(lease)
-            } catch (e: BackupFailure) { throw e }
+            } catch (e: BackupFailure) {
+                spaceFailure = BackupDiskSpace.isFull(e)
+                throw e
+            }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { throw BackupFailure("文件或数据库操作失败；未验证的操作不会显示成功") }
+            catch (e: Exception) {
+                spaceFailure = BackupDiskSpace.isFull(e)
+                if (spaceFailure) throw StorageSpaceFailure(BackupDiskSpace.BACKUP_MESSAGE)
+                throw BackupFailure("文件或数据库操作失败；未验证的操作不会显示成功")
+            }
             finally {
                 cleanupWork()
-                cleanupClosedStages()
+                if (spaceFailure) closedStages.clear() else cleanupClosedStages()
             }
         }
     } }
@@ -68,11 +75,9 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
             val db = liveDatabase()
             val name = db.openHelper.databaseName
             if (name != null && db.isOpen) {
-                val redundantInputs = closedStages.filterValues { verify ->
-                    try { verify() } catch (_: Exception) { false }
-                }.keys
                 DatabaseFileLifecycle.withHealthyDatabase(context, name, db.openHelper.readableDatabase) {
-                    StageFileLifecycle.scan(context, name, allowRemoval = true, discard = redundantInputs, only = closedStages.keys, fault = fault)
+                    StageFileLifecycle.scan(context, name, allowRemoval = true, only = closedStages.keys,
+                        discardCommitted = closedStages.filterValues { it }.keys, fault = fault)
                 }
             }
         } catch (_: Exception) { }
@@ -90,13 +95,9 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         }
         work.delete()
     }
-    private fun space(required: Long = 8L * 1024 * 1024) { requireBackup(availableBytes() >= required, "可用空间不足，未替换当前数据，旧备份已保留") }
-    private fun verifyFile(file: File, preview: ImportPreview): Boolean =
-        file.isFile && file.length() == preview.bytes && BackupFormat.sha(file) == preview.sha256
-
-    private fun verifyDocument(uri: Uri, preview: ImportPreview): Boolean =
-        verifyDocument(uri, preview.bytes, preview.sha256)
-
+    private fun space(required: Long = BackupDiskSpace.RESERVE) {
+        if (availableBytes() < required) throw StorageSpaceFailure(BackupDiskSpace.BACKUP_MESSAGE)
+    }
     private fun verifyDocument(uri: Uri, expectedBytes: Long, expectedHash: String): Boolean {
         documents.read(uri).use { input ->
             val digest = MessageDigest.getInstance("SHA-256")
@@ -113,7 +114,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     }
 
     private suspend fun staged(archive: File, check: () -> Unit, progress: (BackupProgress) -> Unit = {},
-        verifyOriginal: (ImportPreview) -> Boolean): PreparedImport {
+        keepArchive: Boolean = false): PreparedImport {
         val token = id()
         val source = try { ActiveDatabase.selectedName(context) } catch (_: BackupFailure) { null }
         val unpackFolder = File(work, "read-$token")
@@ -141,23 +142,25 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
             files.transition(StagePhase.READY)
             fault("stage-ready")
             val preview = ImportPreview(token, unpacked.manifest, archive.length(), unpacked.archiveSha256)
-            return PreparedImport(preview, archive, unpacked, db, files) { verifyOriginal(preview) }
+            val recoveryArchive = if (keepArchive) preserveArchive(archive, preview, check) else archive
+            return PreparedImport(preview, recoveryArchive, unpacked, db, files)
         } catch (e: Exception) {
             db.close()
             try { files.attestClosed(discardRequested = false) } catch (_: Exception) { }
             throw e
         }
     }
-    private fun closeStage(p: PreparedImport) {
+    private fun closeStage(p: PreparedImport, discardCommitted: Boolean = false) {
+        val discardDuplicate = discardCommitted && p.files.committed
         p.stage.close()
         val eligible = try { p.files.attestClosed(discardRequested = true) } catch (_: Exception) { false }
         fault("stage-before-cleanup")
-        if (eligible) closedStages[p.files.name] = p.originalStillVerifiable
+        if (eligible) closedStages[p.files.name] = discardDuplicate
     }
-    private fun clearPrepared() {
+    private fun clearPrepared(discardCommitted: Boolean = false) {
         val previous = prepared ?: return
         prepared = null
-        closeStage(previous)
+        closeStage(previous, discardCommitted)
     }
     internal suspend fun storageReport(): StorageReport = withContext(Dispatchers.IO) {
         StorageInventory.read(context, availableBytes())
@@ -172,7 +175,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         requireBackup(verifyDocument(uri, bytes.size.toLong(), hash), "诊断清单写入后未通过读回校验")
     }
 
-    suspend fun discardPreview() = operation { clearPrepared() }
+    suspend fun discardPreview() = operation { clearPrepared(discardCommitted = true) }
     suspend fun liveCounts(): Map<String, Long> = operation { engine().exclusive { liveDatabase().withTransaction {
         val sql = liveDatabase().openHelper.readableDatabase; BackupSchema.checkDatabase(sql)
         BackupSchema.tables.associate { table -> table.name to sql.query("SELECT count(*) FROM `${table.name}`").use { it.moveToFirst(); it.getLong(0) } }
@@ -218,25 +221,56 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         if (coordinator != null && !ActiveDatabase.rescuePending(context) && !DatabaseOpenSafety.currentBlocked(context)) coordinator.exclusive { DamageRescue.queueWithLease(context, p.archive, p.preview, replaceFailed, lease) }
         else DamageRescue.queueWithLease(context, p.archive, p.preview, replaceFailed, lease)
     }
+    private val recoveryInputs get() = StageFileLifecycle.retainedArchiveDirectory(context)
+
+    fun retainedInputs(): List<File> = recoveryInputs.listFiles().orEmpty()
+        .filter { it.name.matches(Regex("[0-9a-f]{64}\\.dfbackup")) &&
+            runCatching { DatabaseFileLifecycle.regular(it) }.getOrDefault(false) }
+        .sortedByDescending { it.lastModified() }
+
+    private fun preserveArchive(archive: File, preview: ImportPreview, check: () -> Unit): File {
+        requireBackup(StageFileLifecycle.ownsRetainedArchiveDirectory(context, recoveryInputs))
+        requireBackup(recoveryInputs.isDirectory || recoveryInputs.mkdirs())
+        val target = File(recoveryInputs, preview.sha256 + ".dfbackup")
+        fun verified(file: File) = DatabaseFileLifecycle.regular(file) &&
+            file.length() == preview.bytes && BackupFormat.sha(file) == preview.sha256
+        if (!DatabaseFileLifecycle.present(target)) {
+            space(preview.bytes + BackupDiskSpace.RESERVE)
+            val temporary = File.createTempFile("retaining-", ".partial", recoveryInputs)
+            try {
+                archive.inputStream().use { BackupFormat.copyBounded(it, temporary, checkCancel = check) }
+                requireBackup(verified(temporary), "内部恢复输入校验失败，原备份已保留")
+                fault("preview-before-input-publish")
+                java.nio.file.Files.move(temporary.toPath(), target.toPath())
+            } finally {
+                temporary.delete() // Only this disposable copy. Never unlink an existing recovery input.
+            }
+        }
+        requireBackup(verified(target), "内部恢复输入无法验证，请保留原备份")
+        return target
+    }
+
     suspend fun preview(uri: Uri, progress: (BackupProgress) -> Unit = {}): ImportPreview = operation {
         clearPrepared()
         progress(BackupProgress("正在读取并校验备份")); val coroutine = currentCoroutineContext(); val check = { coroutine.ensureActive() }; space()
         val archive = File(work, "input-${id()}.dfbackup")
         documents.read(uri).use { BackupFormat.copyBounded(it, archive, checkCancel = check) }
-        val next = staged(archive, check, progress) { verifyDocument(uri, it) }; prepared = next
+        val next = staged(archive, check, progress, keepArchive = true); prepared = next
         progress(BackupProgress("校验完成，等待选择导入方式", next.preview.manifest.total)); next.preview
     }
     suspend fun previewInternal(file: File, progress: (BackupProgress) -> Unit = {}): ImportPreview = operation {
         clearPrepared()
-        requireBackup(file.parentFile?.canonicalFile == directory.canonicalFile && file.name.endsWith(".dfbackup") && file.isFile)
+        requireBackup(file in retainedInputs() || file in recentSnapshots())
+        val retained = file.parentFile == recoveryInputs
+        if (retained) requireBackup(BackupFormat.sha(file) == file.nameWithoutExtension, "内部恢复输入已变化")
         val coroutine = currentCoroutineContext(); progress(BackupProgress("正在校验恢复前快照")); val archive = File(work, "input-${id()}.dfbackup")
         file.inputStream().use { BackupFormat.copyBounded(it, archive, checkCancel = { coroutine.ensureActive() }) }
-        val next = staged(archive, { coroutine.ensureActive() }, progress) { verifyFile(file, it) }; prepared = next; next.preview
+        val next = staged(archive, { coroutine.ensureActive() }, progress, keepArchive = true); prepared = next; next.preview
     }
-    private suspend fun createSnapshot(db: DailyFlowDatabase, destination: File, committed: File, check: () -> Unit, progress: (BackupProgress) -> Unit): BackupManifest {
+    private suspend fun createSnapshot(db: DailyFlowDatabase, destination: File, check: () -> Unit, progress: (BackupProgress) -> Unit): BackupManifest {
         space(); val data = File(work, "data-${id()}.json"); fault("snapshot-start")
         val counts = BackupFormat.snapshot(db, data, check) { _, rows -> progress(BackupProgress("正在生成一致数据快照", rows)) }
-        check(); val manifest = BackupFormat.pack(data, destination, counts, Instant.now(clock)); val validated = staged(destination, check) { verifyFile(committed, it) }
+        check(); val manifest = BackupFormat.pack(data, destination, counts, Instant.now(clock)); val validated = staged(destination, check)
         try { requireBackup(validated.preview.manifest == manifest) } finally { closeStage(validated) }
         data.delete(); return manifest
     }
@@ -249,7 +283,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
             BackupFormat.snapshot(liveDatabase(), data, check) { _, rows -> progress(BackupProgress("正在生成一致数据快照", rows)) }
         }
         check(); val manifest = BackupFormat.pack(data, file, counts, Instant.now(clock))
-        val validation = staged(file, check) { verifyDocument(uri, it) }; try { requireBackup(validation.preview.manifest == manifest) } finally { closeStage(validation) }
+        val validation = staged(file, check); try { requireBackup(validation.preview.manifest == manifest) } finally { closeStage(validation) }
         progress(BackupProgress("正在写入所选位置", manifest.total)); fault("document-write")
         documents.write(uri).use { output -> file.inputStream().use { input -> val buffer = ByteArray(16 * 1024); while (true) { check(); val size = input.read(buffer); if (size < 0) break; output.write(buffer, 0, size) }; output.flush() } }
         progress(BackupProgress("正在重新读取并校验目标文件", manifest.total)); val readback = File(work, "readback-${id()}.dfbackup")
@@ -271,7 +305,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         val sequence = maxOf(clock.millis(), previous + 1)
         val target = File(directory, "DailyFlow-pre-restore-${sequence.toString().padStart(20, '0')}-${id()}.dfbackup"); requireBackup(!target.exists())
         val partial = File(directory, target.name + ".partial")
-        try { createSnapshot(db, partial, target, check, progress); requireBackup(partial.renameTo(target), "恢复前快照无法提交，未替换当前数据") }
+        try { createSnapshot(db, partial, check, progress); requireBackup(partial.renameTo(target), "恢复前快照无法提交，未替换当前数据") }
         catch (e: Exception) { partial.delete(); throw e }
         // Old snapshots are untouched until the newly written file has been fully validated.
         val protected = StageFileLifecycle.protectedSnapshots(context)

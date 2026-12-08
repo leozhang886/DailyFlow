@@ -189,5 +189,8 @@ object BackupFormat {
         }
         override fun close() = source.close()
     }
-    internal fun <T> checked(block: () -> T): T = try { block() } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (_: Exception) { throw BackupFailure("备份读取或校验失败，数据未被替换") }
+    internal fun <T> checked(block: () -> T): T = try { block() } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        if (BackupDiskSpace.isFull(e)) throw StorageSpaceFailure(BackupDiskSpace.BACKUP_MESSAGE)
+        throw BackupFailure("备份读取或校验失败，数据未被替换")
+    }
 }

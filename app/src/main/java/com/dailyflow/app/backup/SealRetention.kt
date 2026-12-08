@@ -99,7 +99,6 @@ internal object SealRetention {
             .mapNotNull { load(it, source) }
             .sortedWith(compareByDescending<Seal> { it.createdAt }.thenByDescending { it.directory.name })
         val retained = listOf(latest) + older.take(4)
-        if (retained.size < 5) return
         val coverage = retained.associateBy { it.proof }.toMutableMap()
         val redundant = mutableListOf<Pair<Seal, Seal>>()
         for (old in older.drop(4)) {
@@ -109,9 +108,16 @@ internal object SealRetention {
         }
         // Only a currently verified surviving group can authorize resuming an interrupted retirement.
         resume(context, root, source, coverage, fault)
+        if (retained.size < 5) return
         for ((old, replacement) in redundant) {
             val target = File(root, "retired-" + old.directory.name)
-            if (DatabaseFileLifecycle.present(target)) continue
+            if (!DatabaseFileLifecycle.absent(target)) continue
+            val existing = File(DatabaseFileLifecycle.root(context), "cleanup/${old.directory.name}.json")
+            if (!DatabaseFileLifecycle.absent(existing)) {
+                val intent = try { DatabaseFileLifecycle.read(existing) } catch (_: Exception) { continue }
+                if (intent.optString("state") != "CLEANUP_PENDING" ||
+                    intent.optString("source") != source || intent.optString("type") != "PREFLIGHT") continue
+            }
             val record = JSONObject().put("type", "PREFLIGHT").put("source", source)
                 .put("operationId", old.directory.name.removePrefix("preflight-"))
                 .put("retained", replacement.directory.name)
@@ -147,17 +153,30 @@ internal object SealRetention {
             if (!file.name.endsWith(".json") || !name.matches(directoryName)) continue
             try {
                 val record = DatabaseFileLifecycle.read(file)
-                if (record.optString("state") != "CLEANUP_PENDING" || record.optString("type") != "PREFLIGHT" ||
-                    record.optString("source") != source || record.optString("operationId") != name.removePrefix("preflight-") ||
-                    DatabaseFileLifecycle.present(File(root, name))) continue
+                if (record.optString("type") != "PREFLIGHT" || record.optString("source") != source ||
+                    record.optString("operationId") != name.removePrefix("preflight-")) continue
+                val original = File(root, name)
+                val retired = File(root, "retired-$name")
+                val state = record.optString("state")
+                if (state == "DELETED") {
+                    if (DatabaseFileLifecycle.absent(original) && DatabaseFileLifecycle.absent(retired)) continue
+                    DatabaseFileLifecycle.record(context, "cleanup", name, record.put("state", "QUARANTINED")
+                        .put("reason", "DELETED_SEAL_REAPPEARED"))
+                } else if (state !in setOf("CLEANUP_PENDING", "CLEANUP_FAILED", "QUARANTINED")) continue
+                if (!DatabaseFileLifecycle.absent(original)) continue
+                // A terminal mismatch without surviving files cannot itself authorize a new receipt.
+                if (record.optString("state") != "CLEANUP_PENDING" && DatabaseFileLifecycle.absent(retired)) continue
                 val parts = receiptParts(record.getJSONArray("files"), source)
                 val raw = parts.filterKeys { it in DatabaseFileLifecycle.suffixes.map { suffix -> source + suffix } }
                 val replacement = coverage[record.getString("imageSha256") to raw] ?: continue
                 record.put("retained", replacement.directory.name).put("resumed", true)
-                complete(context, File(root, "retired-$name"), name, record, parts, fault)
+                complete(context, retired, name, record, parts, fault)
             } catch (_: Exception) { /* An unconfirmed group stays protected and visible. */ }
         }
     }
+
+    fun retirementAbsent(root: File, name: String) = directoryName.matches(name) &&
+        DatabaseFileLifecycle.absent(File(root, name)) && DatabaseFileLifecycle.absent(File(root, "retired-$name"))
 
     private fun complete(context: Context, target: File, name: String, record: JSONObject,
         expected: Map<String, Part>, fault: (String) -> Unit) {
@@ -170,13 +189,24 @@ internal object SealRetention {
                 proof != null && DatabaseFileLifecycle.regular(file) && file.length() == proof.bytes &&
                     BackupFormat.sha(file) == proof.sha256
             })
+            DatabaseFileLifecycle.record(context, "cleanup", name, record.put("state", "CLEANUP_PENDING"))
             for (part in remaining.sortedBy { it.name }) {
-                requireBackup(part.delete())
+                if (!part.delete()) {
+                    DatabaseFileLifecycle.record(context, "cleanup", name, record.put("state", "CLEANUP_FAILED")
+                        .put("reason", "UNLINK_FAILED"))
+                    return
+                }
                 fault("seal-after-member")
             }
-            requireBackup(target.delete())
+            if (!target.delete()) {
+                DatabaseFileLifecycle.record(context, "cleanup", name, record.put("state", "CLEANUP_FAILED")
+                    .put("reason", "UNLINK_FAILED"))
+                return
+            }
         }
         fault("seal-before-final-record")
+        requireBackup(retirementAbsent(target.parentFile!!, name))
+        record.remove("reason")
         DatabaseFileLifecycle.record(context, "cleanup", name,
             record.put("state", "DELETED").put("completedAt", System.currentTimeMillis()))
     }

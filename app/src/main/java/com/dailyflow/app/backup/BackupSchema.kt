@@ -4,7 +4,7 @@ import android.database.Cursor
 import androidx.sqlite.db.SupportSQLiteDatabase
 import java.time.LocalDate
 
-class BackupFailure(val explanation: String) : Exception(explanation)
+open class BackupFailure(val explanation: String) : Exception(explanation)
 internal fun requireBackup(ok: Boolean, message: String = "备份数据不完整或不兼容") { if (!ok) throw BackupFailure(message) }
 data class BackupColumn(val name: String, val integer: Boolean = false, val nullable: Boolean = false)
 data class BackupTable(val name: String, val columns: List<BackupColumn>, val keys: List<String>) {
