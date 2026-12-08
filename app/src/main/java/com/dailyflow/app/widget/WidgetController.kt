@@ -8,21 +8,24 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /** Only transient display data. Room remains the sole source of task completion. */
-data class WidgetSnapshot(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: Boolean = false, val loading: Boolean = false) {
+data class WidgetSnapshot(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: Boolean = false, val loading: Boolean = false,
+    val attention: WidgetAttention? = null) {
     val completedCount get() = tasks.count { it.completed }
+    val progress get() = if (tasks.isEmpty()) 0f else completedCount.toFloat() / tasks.size
+    val allCompleted get() = tasks.isNotEmpty() && completedCount == tasks.size
 }
 data class WidgetCommand(val taskId: String, val date: LocalDate, val expected: Boolean, val revision: Long, val target: Boolean)
 enum class WidgetActionResult { APPLIED, STALE, EXPIRED, MISSING, FAILED }
 class WidgetController(private val repository: TaskRepository, private val clock: Clock = Clock.systemDefaultZone()) {
     suspend fun snapshot(): WidgetSnapshot {
         val date = LocalDate.now(clock)
-        return try { WidgetSnapshot(date, repository.observeDay(date).first()) }
+        return try { WidgetSnapshot(date, organizeTasks(repository.observeDay(date).first(), TaskListOptions())) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { WidgetSnapshot(date, error = true) }
     }
     suspend fun execute(command: WidgetCommand): WidgetActionResult {
         if (command.date != LocalDate.now(clock)) return WidgetActionResult.EXPIRED
-        if (command.revision < 0 || command.taskId.isBlank()) return WidgetActionResult.STALE
+        if (!validWidgetCommand(command)) return WidgetActionResult.STALE
         return try {
             when (repository.completeFromSnapshot(command.taskId, command.date, command.expected, command.revision, command.target) { LocalDate.now(clock) }) {
                 CompletionResult.APPLIED -> WidgetActionResult.APPLIED
@@ -34,6 +37,8 @@ class WidgetController(private val repository: TaskRepository, private val clock
         catch (_: Exception) { WidgetActionResult.FAILED }
     }
 }
+internal fun validWidgetCommand(command: WidgetCommand) = command.revision >= 0 && command.taskId.isNotBlank() &&
+    command.taskId.length <= 100 && command.taskId.none { it.isISOControl() } && command.date.year in 1..9999 && command.target != command.expected
 fun nextWidgetMidnight(clock: Clock = Clock.systemDefaultZone()): Long =
     LocalDate.now(clock).plusDays(1).atStartOfDay(clock.zone).toInstant().toEpochMilli()
 

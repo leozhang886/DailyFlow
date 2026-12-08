@@ -18,7 +18,13 @@ class DailyFlowApplication : Application() {
     val database: DailyFlowDatabase get() { check(!ActiveDatabase.rescuePending(this)) { "数据库已进入安全救援流程" }; return databaseHandle.value }
     val databaseWasInitialized: Boolean get() = databaseHandle.isInitialized()
     val reminders: ReminderRuntime by lazy { ReminderRuntime(this, database) }
-    private val repositoryHandle = lazy { UpdatingTaskRepository(ReminderAwareRepository(RoomTaskRepository(database), reminders.engine)) { WidgetUpdates.request(this) } }
+    private val repositoryHandle = lazy { UpdatingTaskRepository(ReminderAwareRepository(RoomTaskRepository(database), reminders.engine) {
+        check(!ActiveDatabase.rescuePending(this) && !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(this))
+        check(database.reminderDao().alarm()?.state !in com.dailyflow.app.widget.widgetBlockedAlarmStates) {
+            "请先在数据管理中处理未完成的系统同步"
+        }
+    }) { WidgetUpdates.request(this) } }
     val repository: TaskRepository get() { check(!ActiveDatabase.rescuePending(this)) { "数据库已进入安全救援流程" }; return repositoryHandle.value }
     val backups: BackupManager by lazy { BackupManager(this, { database }, { reminders.engine }, { reminders.restoreSync }) }
+    val widgetStates by lazy { com.dailyflow.app.widget.WidgetStateStore(this) }
 }

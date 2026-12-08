@@ -11,6 +11,7 @@ import androidx.glance.action.*
 import androidx.glance.appwidget.*
 import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.appwidget.action.actionSendBroadcast
 import androidx.glance.layout.*
 import androidx.glance.text.*
 import androidx.glance.semantics.contentDescription
@@ -28,21 +29,11 @@ private val surface = ColorProvider(day = Color(0xFFF5F7FF), night = Color(0xFF1
 private val accent = ColorProvider(day = Color(0xFF2454C5), night = Color(0xFFAAC7FF))
 
 class DailyTaskWidget : GlanceAppWidget(errorUiLayout = R.layout.widget_error) {
-    override val sizeMode = SizeMode.Responsive(setOf(DpSize(240.dp, 280.dp), DpSize(320.dp, 380.dp)))
+    override val sizeMode = SizeMode.Responsive(setOf(DpSize(180.dp, 200.dp), DpSize(240.dp, 280.dp), DpSize(320.dp, 380.dp), DpSize(420.dp, 520.dp)))
     override val stateDefinition = null
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val repository = (context.applicationContext as DailyFlowApplication).repository
-        val dates = flow {
-            while (true) {
-                emit(LocalDate.now())
-                delay((nextWidgetMidnight() - System.currentTimeMillis()).coerceAtLeast(1000))
-            }
-        }.distinctUntilChanged()
-        val snapshots = dates.flatMapLatest { day ->
-            repository.observeDay(day).map { WidgetSnapshot(day, it) }
-                .catch { emit(WidgetSnapshot(day, error = true)) }
-        }
+        val snapshots = (context.applicationContext as DailyFlowApplication).widgetStates.states
         provideContent {
             val state by snapshots.collectAsState(WidgetSnapshot(LocalDate.now(), loading = true))
             DailyWidgetContent(state)
@@ -53,43 +44,70 @@ class DailyTaskWidget : GlanceAppWidget(errorUiLayout = R.layout.widget_error) {
 @Composable
 internal fun DailyWidgetContent(state: WidgetSnapshot) {
     val context = LocalContext.current
+    val compact = LocalSize.current.width.value < 240
     val layout = widgetLayoutPolicy(LocalSize.current.width.value,LocalSize.current.height.value,context.resources.configuration.fontScale)
+    val widgetId = runCatching { GlanceAppWidgetManager(context).getAppWidgetId(LocalGlanceId.current) }.getOrDefault(0)
+    val showMetadata = LocalSize.current.height.value >= 360 && context.resources.configuration.fontScale < 1.6f
     val limit = layout.visibleRows
     Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface).padding(12.dp)) {
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(GlanceModifier.defaultWeight().clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))) {
                 if(layout.showBrand)Text("DailyFlow", style = TextStyle(color = accent, fontSize = 12.sp))
-                Text(state.date.toString(), maxLines = 2, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
+                Text(if(compact && context.resources.configuration.fontScale>=2.5f)"${state.date.dayOfMonth}日" else if(compact)"%02d/%02d".format(java.util.Locale.ROOT,state.date.monthValue,state.date.dayOfMonth) else state.date.toString(), maxLines = if(compact)1 else 2, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
             }
             Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()), contentAlignment = Alignment.Center) {
                 Image(provider=ImageProvider(R.drawable.ic_widget_refresh),contentDescription="刷新今日任务",modifier=GlanceModifier.size(24.dp),colorFilter=ColorFilter.tint(accent))
             }
         }
-        Text(when { state.loading -> "加载中…"; state.error -> "计数暂不可用"; else -> if(!layout.showBrand)"完成 "+state.completedCount+" / "+state.tasks.size else "已完成 "+state.completedCount+" / "+state.tasks.size }, style = TextStyle(color = muted, fontSize = 13.sp))
+        Text(when { state.loading -> "加载中…"; compact && context.resources.configuration.fontScale>=2.5f && (state.error || state.attention!=null) -> if(state.attention==WidgetAttention.RESTORE_PENDING)"待同步" else "需处理"; state.error || state.attention != null -> "计数暂不可用"; compact && context.resources.configuration.fontScale >= 2 -> "${state.completedCount} / ${state.tasks.size}"; else -> if(!layout.showBrand)"完成 "+state.completedCount+" / "+state.tasks.size else "已完成 "+state.completedCount+" / "+state.tasks.size }, maxLines = 1, style = TextStyle(color = muted, fontSize = 13.sp))
+        if (!state.loading && !state.error && state.attention == null) {
+            Spacer(GlanceModifier.height(2.dp))
+            LinearProgressIndicator(progress = state.progress, modifier = GlanceModifier.fillMaxWidth().height(4.dp), color = accent, backgroundColor = muted)
+        }
         Spacer(GlanceModifier.height(4.dp))
         when {
             state.loading -> Text("正在加载今日任务…", style = TextStyle(color = muted))
+            state.attention != null -> if(layout.visibleRows>0) Text(state.attention.message, maxLines = 3,
+                modifier = GlanceModifier.defaultWeight().fillMaxWidth().clickable(actionStartActivity(WidgetNavigation.homeIntent(context))), style = TextStyle(color = ink, fontSize = 13.sp))
+                else Spacer(GlanceModifier.defaultWeight())
             state.error -> Text("暂时无法读取任务，请点刷新重试", style = TextStyle(color = ink))
             state.tasks.isEmpty() -> Text("今天暂无任务，点此打开 App 添加", modifier = GlanceModifier.fillMaxWidth().padding(vertical = 20.dp)
                 .clickable(actionStartActivity(WidgetNavigation.homeIntent(context))), style = TextStyle(color = muted))
-            else -> state.tasks.take(limit).forEach { task ->
+            else -> Column(GlanceModifier.fillMaxWidth()) { state.tasks.take(limit).forEach { task ->
                 Row(GlanceModifier.fillMaxWidth().height(layout.rowHeight.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<CompleteWidgetAction>(WidgetActions.parameters(task)))
+                    Box(GlanceModifier.size(48.dp).clickable(actionSendBroadcast(WidgetClickIntents.intent(context, widgetId, task)))
                         .semantics { contentDescription = (if (task.completed) "撤销完成：" else "完成：")+task.title },
                         contentAlignment = Alignment.Center) {
                         Image(provider=ImageProvider(if(task.completed)R.drawable.ic_widget_done else R.drawable.ic_widget_empty),contentDescription=null,modifier=GlanceModifier.size(26.dp),colorFilter=ColorFilter.tint(accent))
                     }
-                    Text((if (task.completed) "已完成 · " else "")+task.title, maxLines = 2,
-                        modifier = GlanceModifier.defaultWeight().fillMaxHeight().clickable(actionStartActivity(WidgetNavigation.detailIntent(context, task.taskId, task.date))).padding(vertical = 5.dp),
-                        style = TextStyle(color = if (task.completed) muted else ink, fontSize = 14.sp))
+                    Column(GlanceModifier.defaultWeight().fillMaxHeight().clickable(actionStartActivity(WidgetNavigation.detailIntent(context, task.taskId, task.date))).padding(vertical = 5.dp)) {
+                        Text((if (task.completed) "已完成 · " else "")+task.title, maxLines = if(showMetadata)1 else 2,
+                            style = TextStyle(color = if (task.completed) muted else ink, fontSize = 14.sp))
+                        if(showMetadata) widgetTaskMetadata(task).takeIf { it.isNotEmpty() }?.let { Text(it, maxLines = 1, style = TextStyle(color = muted, fontSize = 11.sp)) }
+                    }
                 }
-            }
+            } }
         }
-        if (state.tasks.size > limit) Box(GlanceModifier.fillMaxWidth().height(layout.footerHeight.dp).clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),contentAlignment=Alignment.CenterStart) {
-            Text(if(context.resources.configuration.fontScale>=2.5f)"打开全部" else if(!layout.showBrand)"打开全部 · "+state.tasks.size+" 项" else "还有 "+(state.tasks.size-limit)+" 项 · 打开全部", style=TextStyle(color=accent,fontSize=12.sp),maxLines=2)
+        Box(GlanceModifier.fillMaxWidth().height(layout.footerHeight.dp).clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),contentAlignment=Alignment.CenterStart) {
+            Text(when {
+                context.resources.configuration.fontScale>=2.5f -> "打开全部"
+                state.attention != null || state.error -> "打开 App 处理"
+                state.allCompleted -> "今日任务已完成 · 打开 App"
+                state.tasks.size <= limit -> "打开 App"
+                !layout.showBrand -> "打开全部 · "+state.tasks.size+" 项"
+                else -> "还有 "+(state.tasks.size-limit)+" 项 · 打开全部"
+            }, style=TextStyle(color=accent,fontSize=12.sp),maxLines=2)
         }
     }
 }
+
+internal fun widgetTaskMetadata(task: com.dailyflow.app.domain.TaskOccurrence): String = buildList {
+    if(task.priority == com.dailyflow.app.domain.Priority.HIGH) add("高优先级")
+    task.reminder?.takeIf { it.enabled }?.let {
+        val day = when { it.offsetDays < 0 -> "提前${-it.offsetDays}天 "; it.offsetDays > 0 -> "延后${it.offsetDays}天 "; else -> "" }
+        add("提醒 " + day + "%02d:%02d".format(java.util.Locale.ROOT, it.minute / 60, it.minute % 60))
+    }
+}.joinToString(" · ")
 
 class DailyTaskWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = DailyTaskWidget()

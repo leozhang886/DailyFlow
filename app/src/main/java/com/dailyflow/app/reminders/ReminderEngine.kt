@@ -34,7 +34,9 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
         safeReconcile()
         result
     } }
-    suspend fun reconcile() = withContext(Dispatchers.IO) { mutex.withLock { if (accessAllowed()) safeReconcile() } }
+    suspend fun reconcile(beforeReconcile: suspend () -> Boolean = { true }) = withContext(Dispatchers.IO) {
+        mutex.withLock { if (accessAllowed() && beforeReconcile()) safeReconcile() }
+    }
     suspend fun fire(taskId: String, date: LocalDate, token: String) = withContext(Dispatchers.IO) { mutex.withLock {
         if (!accessAllowed()) return@withLock
         val current = dao.alarm() ?: return@withLock
