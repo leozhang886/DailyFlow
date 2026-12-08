@@ -13,23 +13,45 @@ import kotlinx.coroutines.*
 /** All identity fields are in data, not extras; a row moving never retargets an older PendingIntent. */
 object WidgetClickIntents {
     const val COMPLETE = "com.dailyflow.app.WIDGET_COMPLETE_SNAPSHOT"
-    private const val COMPLETE_ROW = "com.dailyflow.app.WIDGET_COMPLETE_ROW"
+    // Keep the original action value so cached completion PendingIntents still work.
+    private const val ROW_CLICK = "com.dailyflow.app.WIDGET_COMPLETE_ROW"
     private const val ROW_IDENTITY = "dailyflow.widget.rowIdentity"
+    private const val DETAIL_WIDGET_ID = "dailyflow.widget.detailWidgetId"
 
     private fun templateUri(id: Int) = Uri.Builder().scheme("dailyflow").authority("widget-row")
         .appendPath(id.toString()).build()
 
     internal fun rowTemplate(context: Context, id: Int): Intent = Intent(context, WidgetClickReceiver::class.java)
-        .setAction(COMPLETE_ROW).setPackage(context.packageName).setData(templateUri(id))
+        .setAction(ROW_CLICK).setPackage(context.packageName).setData(templateUri(id))
 
     internal fun rowFillIn(context: Context, id: Int, task: TaskOccurrence): Intent =
         Intent().putExtra(ROW_IDENTITY, intent(context, id, task).dataString)
 
-    internal fun decodeRow(context: Context, request: Intent): Pair<Int, WidgetCommand>? {
-        if (request.action != COMPLETE_ROW || request.component != ComponentName(context, WidgetClickReceiver::class.java) ||
+    internal fun detailFillIn(id: Int, task: TaskOccurrence): Intent = Intent()
+        .putExtra(DETAIL_WIDGET_ID, id)
+        .putExtra(WidgetNavigation.TASK_ID, task.taskId)
+        .putExtra(WidgetNavigation.DATE, task.date.toString())
+
+    private fun rowWidgetId(context: Context, request: Intent): Int? {
+        if (request.action != ROW_CLICK || request.component != ComponentName(context, WidgetClickReceiver::class.java) ||
             request.`package` != context.packageName) return null
         val id = request.data?.lastPathSegment?.toIntOrNull()?.takeIf { it > 0 } ?: return null
-        if (request.data != templateUri(id)) return null
+        return id.takeIf { request.data == templateUri(it) }
+    }
+
+    internal fun decodeRowDetail(context: Context, request: Intent): Pair<Int, Intent>? {
+        val id = rowWidgetId(context, request) ?: return null
+        if (request.hasExtra(ROW_IDENTITY) || request.getIntExtra(DETAIL_WIDGET_ID, -1) != id) return null
+        val taskId = request.getStringExtra(WidgetNavigation.TASK_ID) ?: return null
+        val today = LocalDate.now()
+        if (request.getStringExtra(WidgetNavigation.DATE) != today.toString()) return null
+        val detail = WidgetNavigation.detailIntent(context, taskId, today)
+        return if (WidgetNavigation.destination(detail) != null) id to detail else null
+    }
+
+    internal fun decodeRow(context: Context, request: Intent): Pair<Int, WidgetCommand>? {
+        val id = rowWidgetId(context, request) ?: return null
+        if (request.hasExtra(DETAIL_WIDGET_ID)) return null
         val proof = request.getStringExtra(ROW_IDENTITY)?.takeIf { it.length <= 1024 } ?: return null
         val canonical = Intent(request).setAction(COMPLETE).setData(Uri.parse(proof))
         return decode(context, canonical)?.takeIf { it.first == id && it.second.decisionStamp != null }
@@ -63,6 +85,15 @@ object WidgetClickIntents {
 
 class WidgetClickReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val detail = try { WidgetClickIntents.decodeRowDetail(context, intent) }
+        catch (_: RuntimeException) { null }
+        if (detail != null) {
+            val (id, destination) = detail
+            if (WidgetClickIntents.belongsToProvider(context, id)) {
+                context.startActivity(destination.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
         val decoded = try {
             WidgetClickIntents.decode(context,intent) ?: WidgetClickIntents.decodeRow(context, intent)
         } catch (_: RuntimeException) { null }

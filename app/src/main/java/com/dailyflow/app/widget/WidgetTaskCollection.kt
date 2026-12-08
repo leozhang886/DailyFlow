@@ -77,17 +77,17 @@ internal class WidgetTaskListFactory(
     override fun getCount(): Int = tasks.size
     override fun getViewTypeCount(): Int = 1
     override fun getLoadingView(): RemoteViews? = null
-    override fun hasStableIds(): Boolean = true
-    override fun getItemId(position: Int): Long = tasks.getOrNull(position)?.let { task ->
-        val uuid = runCatching { java.util.UUID.fromString(task.taskId) }.getOrNull()
-        if (uuid != null) uuid.mostSignificantBits xor uuid.leastSignificantBits
-        else task.taskId.fold(1125899906842597L) { value, c -> value * 31 + c.code }
-    } ?: android.widget.AdapterView.INVALID_ROW_ID
+    // Android's Long ID cannot represent every task ID and occurrence date without collisions.
+    // Positions are valid only for the current snapshot. Clicks carry the full occurrence identity.
+    override fun hasStableIds(): Boolean = false
+    override fun getItemId(position: Int): Long =
+        if (position in tasks.indices) position.toLong() else android.widget.AdapterView.INVALID_ROW_ID
 
     override fun getViewAt(position: Int): RemoteViews? {
         val task = tasks.getOrNull(position) ?: return null
         return RemoteViews(context.packageName, R.layout.widget_task_list_row).apply {
             setTextViewText(R.id.widget_task_title, task.title)
+            setOnClickFillInIntent(R.id.widget_task_title, WidgetClickIntents.detailFillIn(id, task))
             setImageViewResource(R.id.widget_task_check, if (task.completed) R.drawable.ic_widget_done else R.drawable.ic_widget_empty)
             setContentDescription(R.id.widget_task_check, (if (task.completed) "撤销完成：" else "完成：") + task.title)
             if (task.decisionStamp != null) setOnClickFillInIntent(R.id.widget_task_check, WidgetClickIntents.rowFillIn(context, id, task))

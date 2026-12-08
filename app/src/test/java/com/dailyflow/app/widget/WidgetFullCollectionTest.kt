@@ -128,7 +128,7 @@ class WidgetFullCollectionTest : Round3PressureAudit() {
         })
         assertEquals(20, (0 until list.count).map(list::getItemId).toSet().size)
         assertNull(list.getViewAt(20))
-        assertTrue(list.hasStableIds())
+        assertFalse("Collection only identifies positions within one snapshot", list.hasStableIds())
         for (count in listOf(10, 5, 2, 0)) {
             // Use the same API that deletes tasks from the normal application list.
             frame().tasks.drop(count).forEach { app.repository.delete(it.taskId, today, EditScope.SINGLE) }
@@ -154,7 +154,7 @@ class WidgetFullCollectionTest : Round3PressureAudit() {
                 override fun getCount() = factory.count
                 override fun getItem(position: Int) = position
                 override fun getItemId(position: Int) = factory.getItemId(position)
-                override fun hasStableIds() = true
+                override fun hasStableIds() = factory.hasStableIds()
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val row = requireNotNull(factory.getViewAt(position))
                     // The framework factory Binder normally sets this flag on collection rows.
