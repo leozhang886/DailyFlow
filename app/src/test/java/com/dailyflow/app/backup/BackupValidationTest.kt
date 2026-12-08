@@ -50,8 +50,18 @@ class BackupValidationTest {
     @Test fun missingManifestIsRejected()=runBlocking {rejected(zip(listOf("data.json" to data.toString().toByteArray())))}
     @Test fun missingDataIsRejected()=runBlocking {rejected(zip(listOf("manifest.json" to manifest.toString().toByteArray())))}
     @Test fun missingChecksumsIsRejected()=runBlocking {rejected(zip(listOf("manifest.json" to manifest.toString().toByteArray(),"data.json" to data.toString().toByteArray())))}
-    @Test fun futureBackupVersionIsRejected()=runBlocking {manifest.put("backupFormatVersion",4);rejected(forged(),"格式版本")}
-    @Test fun unsupportedDatabaseVersionIsRejected()=runBlocking {manifest.put("databaseSchemaVersion",7);rejected(forged(),"数据库备份版本")}
+    @Test fun futureBackupVersionIsRejected() = runBlocking {
+        manifest.put("backupFormatVersion", 6)
+        rejected(forged(), "格式版本")
+        manifest.put("backupFormatVersion", 2)
+        rejected(forged(), "数据库备份版本")
+    }
+    @Test fun unsupportedDatabaseVersionIsRejected() = runBlocking {
+        for (schema in listOf(8, 6)) {
+            manifest.put("databaseSchemaVersion", schema)
+            rejected(forged(), "数据库备份版本")
+        }
+    }
     @Test fun versionMustBeJsonIntegerNotString()=runBlocking {manifest.put("backupFormatVersion","1");rejected(forged())}
     @Test fun unknownManifestFieldIsNotIgnored()=runBlocking {manifest.put("unknownCriticalSetting",true);rejected(forged(),"未知关键")}
     @Test fun unknownDataFieldIsNotIgnored()=runBlocking {data.put("unknownSettings",JSONObject().put("important",true));rejected(forged())}

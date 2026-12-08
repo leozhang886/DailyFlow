@@ -88,7 +88,15 @@ class CalendarCompatibilityTest {
     }
     @Test fun legacyFullRestoreIntoEmptyDatabasePreservesCompletion()=runBlocking {
         val source=v5Archive();val m=manager()
-        try{val p=m.preview(Uri.fromFile(source));restore(m,p.token,true);assertEquals(12345L,RoomTaskRepository(db,clock).observeDay(day).first().single().completedAt);assertEquals(1,db.taskDao().dayStateCount());assertEquals(6,db.openHelper.readableDatabase.version)}finally{m.discardPreview()}
+        try {
+            val preview = m.preview(Uri.fromFile(source))
+            assertEquals(1, preview.manifest.backupFormatVersion)
+            assertEquals(5, preview.manifest.databaseSchemaVersion)
+            restore(m, preview.token, true)
+            assertEquals(12345L, RoomTaskRepository(db,clock).observeDay(day).first().single().completedAt)
+            assertEquals(1, db.taskDao().dayStateCount())
+            assertEquals(7, db.openHelper.readableDatabase.version)
+        } finally { m.discardPreview() }
     }
     private fun fixtureFile():File {
         val year=2040;val first=LocalDate.of(year,1,1)
@@ -146,11 +154,17 @@ class CalendarCompatibilityTest {
         assertTrue(archive.length()<=BackupFormat.LEGACY_MAX_ARCHIVE)
         val m=manager()
         try{
-            val p=m.preview(Uri.fromFile(archive));assertEquals(count.toLong(),p.manifest.counts["tasks"]);assertEquals(5,p.manifest.databaseSchemaVersion)
-            val current=File(ctx.cacheDir,"SYNTHETIC-large-v2.dfbackup");m.export(Uri.fromFile(current))
-            val expanded=BackupFormat.unpack(current,File(ctx.cacheDir,"SYNTHETIC-large-v2-read"))
-            assertEquals(6,expanded.manifest.databaseSchemaVersion);assertTrue(expanded.data.length()>BackupFormat.LEGACY_MAX_DATA);assertTrue(expanded.data.length()<=BackupFormat.MAX_DATA)
-            val proof=File("build/phase3a1-calendar","v1-size-compatibility.json");proof.parentFile!!.mkdirs();proof.writeText(JSONObject().put("synthetic",true).put("rows",count).put("v1DataBytes",data.length()).put("v2DataBytes",expanded.data.length()).put("v1Sha256",BackupFormat.sha(archive)).put("v2Sha256",BackupFormat.sha(current)).toString())
+            val p=m.preview(Uri.fromFile(archive));assertEquals(count.toLong(),p.manifest.counts["tasks"])
+            assertEquals(1,p.manifest.backupFormatVersion);assertEquals(5,p.manifest.databaseSchemaVersion)
+            val current=File(ctx.cacheDir,"SYNTHETIC-large-v4.dfbackup");m.export(Uri.fromFile(current))
+            val expanded=BackupFormat.unpack(current,File(ctx.cacheDir,"SYNTHETIC-large-v4-read"))
+            assertEquals(4, expanded.manifest.backupFormatVersion)
+            assertEquals(7, expanded.manifest.databaseSchemaVersion)
+            assertEquals(count.toLong(), expanded.manifest.counts["tasks"])
+            assertNull(expanded.conflicts)
+            assertTrue(expanded.data.length()>BackupFormat.LEGACY_MAX_DATA)
+            assertTrue(expanded.data.length()<=BackupFormat.MAX_DATA)
+            val proof=File("build/phase3a1-calendar","v1-size-compatibility.json");proof.parentFile!!.mkdirs();proof.writeText(JSONObject().put("synthetic",true).put("rows",count).put("v1DataBytes",data.length()).put("v4DataBytes",expanded.data.length()).put("v1Sha256",BackupFormat.sha(archive)).put("v4Sha256",BackupFormat.sha(current)).toString())
         }finally{m.discardPreview()}
     }
     @Test fun unknownColumnCannotBeSilentlyOmittedFromBackup()=runBlocking {

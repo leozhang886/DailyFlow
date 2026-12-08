@@ -141,11 +141,29 @@ class CalendarDataTest {
     }
     @Test fun calendarAndHistoryRoundTripAllFourteenTables()=runBlocking {
         install();val tasks=RoomTaskRepository(db,clock);val id=tasks.create("history","note",day);tasks.setCompleted(id,day,true)
-        val folder=File(ctx.cacheDir,"SYNTHETIC-roundtrip-"+UUID.randomUUID()).apply{mkdirs()};val data=File(folder,"data.json");val counts=BackupFormat.snapshot(db,data);assertEquals(14,counts.size)
-        val archive=File(folder,"backup.dfbackup");val manifest=BackupFormat.pack(data,archive,counts);assertEquals(2,manifest.backupFormatVersion);assertEquals(6,manifest.databaseSchemaVersion)
+        val historicalDate = day.minusDays(1)
+        assertTrue(CalendarUserRepository(db, clock).setDay(historicalDate, PersonalDayMode.AS_REST_DAY, confirmPast = true))
+        val savedOverride = requireNotNull(db.calendarUserDao().day(historicalDate))
+        val savedEvent = db.calendarUserDao().events(historicalDate).single()
+        val folder=File(ctx.cacheDir,"SYNTHETIC-roundtrip-"+UUID.randomUUID()).apply{mkdirs()};val data=File(folder,"data.json")
+        val counts = BackupFormat.snapshot(db,data)
+        assertEquals(16, counts.size)
+        assertEquals(BackupSchema.v6Tables.map { it.name }.toSet() +
+            setOf("personal_day_overrides", "history_adjustment_events"), counts.keys)
+        assertEquals(1L, counts["personal_day_overrides"])
+        assertEquals(1L, counts["history_adjustment_events"])
+        val archive=File(folder,"backup.dfbackup")
+        val manifest=BackupFormat.pack(data,archive,counts)
+        assertEquals(4, manifest.backupFormatVersion)
+        assertEquals(7, manifest.databaseSchemaVersion)
+        assertNull(manifest.conflictBundleSha256)
         val unpacked=BackupFormat.unpack(archive,File(folder,"unpacked"));val other=Room.inMemoryDatabaseBuilder(ctx,DailyFlowDatabase::class.java).build()
         try{other.withTransactionForTest {BackupFormat.readRows(unpacked.data,unpacked.manifest){table,row->table.insert(other.openHelper.writableDatabase,row)}}
-            BackupSchema.checkDatabase(other.openHelper.readableDatabase);assertEquals(db.calendarDao().completed(id,day),other.calendarDao().completed(id,day));assertEquals(db.calendarDao().year(2040),other.calendarDao().year(2040))
+            BackupSchema.checkDatabase(other.openHelper.readableDatabase)
+            assertEquals(db.calendarDao().completed(id,day),other.calendarDao().completed(id,day))
+            assertEquals(db.calendarDao().year(2040),other.calendarDao().year(2040))
+            assertEquals(savedOverride, other.calendarUserDao().day(historicalDate))
+            assertEquals(savedEvent, other.calendarUserDao().events(historicalDate).single())
         }finally{other.close()}
     }
     @Test fun partialAnnualDatabaseIsNotExportedAsValid()=runBlocking {install();db.openHelper.writableDatabase.execSQL("DELETE FROM calendar_days WHERE date=?",arrayOf(LocalDate.of(2040,1,1).toEpochDay()));try{BackupFormat.snapshot(db,File(ctx.cacheDir,"bad-calendar.json"));fail()}catch(_:CalendarFailure){}}
@@ -164,7 +182,7 @@ class CalendarDataTest {
             for(table in BackupSchema.v5Tables)before[table.name]=old.rawQuery(table.selectSql,null).use{c->buildList{while(c.moveToNext())add((0 until c.columnCount).map{if(c.isNull(it))null else c.getString(it)})}}
             old.version=5
         }
-        db.close();db=DailyFlowDatabase.open(ctx,name);assertEquals(6,db.openHelper.writableDatabase.version)
+        db.close();db=DailyFlowDatabase.open(ctx,name);assertEquals(7,db.openHelper.writableDatabase.version)
         for(table in BackupSchema.v5Tables)assertEquals(table.name,before[table.name],db.openHelper.readableDatabase.query(table.selectSql).use{c->buildList{while(c.moveToNext())add((0 until c.columnCount).map{if(c.isNull(it))null else c.getString(it)})}})
         assertNull(db.calendarDao().completed("old",day))
         val repository=RoomTaskRepository(db,clock);val legacy=repository.observeDay(day).first().single();assertEquals(12345L,legacy.completedAt);assertEquals("LEGACY_CURRENT",legacy.historyContentOrigin)

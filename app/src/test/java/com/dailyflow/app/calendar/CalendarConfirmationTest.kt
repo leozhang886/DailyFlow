@@ -207,12 +207,18 @@ class CalendarConfirmationTest {
     @Test fun roomStillUsesAllFourteenExportedVersionSixTables() = runBlocking {
         withRoom { db ->
             val sqlite = db.openHelper.writableDatabase
-            assertEquals(6, sqlite.version)
-            val resource = requireNotNull(javaClass.classLoader?.getResourceAsStream(
-                "com.dailyflow.app.data.DailyFlowDatabase/6.json"))
-            val entities = JSONObject(resource.bufferedReader().use { it.readText() })
-                .getJSONObject("database").getJSONArray("entities")
-            val expected = (0 until entities.length()).map { entities.getJSONObject(it).getString("tableName") }.toSet()
+            assertEquals(7, sqlite.version)
+            fun exportedTables(version: Int): Set<String> {
+                val resource = requireNotNull(javaClass.classLoader?.getResourceAsStream(
+                    "com.dailyflow.app.data.DailyFlowDatabase/$version.json"))
+                val entities = JSONObject(resource.bufferedReader().use { it.readText() })
+                    .getJSONObject("database").getJSONArray("entities")
+                return (0 until entities.length()).map { entities.getJSONObject(it).getString("tableName") }.toSet()
+            }
+            val legacy = exportedTables(6)
+            assertEquals(14, legacy.size)
+            val expected = exportedTables(7)
+            assertEquals(legacy + setOf("personal_day_overrides", "history_adjustment_events"), expected)
             val actual = sqlite.query("SELECT name FROM sqlite_master WHERE type='table'").use { rows ->
                 buildSet {
                     while (rows.moveToNext()) {
@@ -221,7 +227,7 @@ class CalendarConfirmationTest {
                     }
                 }
             }
-            assertEquals(14, expected.size)
+            assertEquals(16, expected.size)
             assertEquals(expected, actual)
         }
     }

@@ -105,14 +105,18 @@ class IndependentRound2CalendarAuditTest {
             val repo = CalendarRepository(db)
             assertNull(db.calendarDao().year(2027))
             unknown(repo.classify(originalDate))
+            val pending = repo.preview(officialAsset(2027))
+            assertEquals(v2.candidate.datasetId, pending.datasetId)
+            assertEquals(CalendarSourceConfirmation.PENDING, pending.verification.source)
+            assertEquals(CalendarIntegrityStatus.VERIFIED, pending.verification.integrity)
+            assertEquals(CalendarActivationStatus.INACTIVE, pending.verification.activation)
             try {
-                repo.preview(officialAsset(2027))
-                fail("the Room v6 preview path must not accept v2 for activation")
-            } catch (_: CalendarFailure) {
-                assertNull(db.calendarDao().year(2027))
-                assertNull(db.calendarDao().dataset(v2.candidate.datasetId))
-                unknown(repo.classify(originalDate))
-            }
+                repo.import(pending.token, sourceConfirmed = false)
+                fail("Manual preview must not install a year without confirming its source")
+            } catch (_: CalendarFailure) { }
+            assertNull(db.calendarDao().year(2027))
+            assertNull(db.calendarDao().dataset(v2.candidate.datasetId))
+            unknown(repo.classify(originalDate))
         }
     }
 
@@ -148,7 +152,7 @@ class IndependentRound2CalendarAuditTest {
             assertEquals(saved, db.calendarDao().dataset(active.activeDatasetId))
             assertEquals(days, db.calendarDao().days(active.activeDatasetId))
             assertNull(db.calendarDao().dataset(candidate.datasetId))
-            assertEquals(6, db.openHelper.writableDatabase.version)
+            assertEquals(7, db.openHelper.writableDatabase.version)
         }
     }
 

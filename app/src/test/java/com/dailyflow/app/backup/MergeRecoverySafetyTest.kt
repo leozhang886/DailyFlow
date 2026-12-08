@@ -136,8 +136,12 @@ class MergeRecoverySafetyTest {
     }
     @Test fun conflictingRecordsAreIncludedInNextBackup()=runBlocking{
         val id=add("SYNTHETIC backup");save();repo.updateContent(id,day,"SYNTHETIC current","SYNTHETIC current note",EditScope.SINGLE);prepare();activate();val count=records().length();save()
-        val decoded=BackupFormat.unpack(file,File(ctx.cacheDir,"export-conflicts"));assertEquals(3,decoded.manifest.backupFormatVersion);assertEquals(6,decoded.manifest.databaseSchemaVersion)
-        assertEquals(count,ConflictPreservation.validate(decoded.conflicts!!).length());assertEquals("SYNTHETIC current",side("tasks","current").single()[1]);assertEquals("SYNTHETIC backup",side("tasks","incoming").single()[1])
+        val decoded=BackupFormat.unpack(file,File(ctx.cacheDir,"export-conflicts"))
+        assertEquals(5, decoded.manifest.backupFormatVersion)
+        assertEquals(7, decoded.manifest.databaseSchemaVersion)
+        val attachment = requireNotNull(decoded.conflicts)
+        assertEquals(BackupFormat.sha(attachment), decoded.manifest.conflictBundleSha256)
+        assertEquals(count,ConflictPreservation.validate(attachment).length());assertEquals("SYNTHETIC current",side("tasks","current").single()[1]);assertEquals("SYNTHETIC backup",side("tasks","incoming").single()[1])
     }
     @Test fun conflictsSurviveAnotherRestoreAndReopen()=runBlocking{
         val id=add("SYNTHETIC backup");save();repo.updateContent(id,day,"SYNTHETIC current","SYNTHETIC current note",EditScope.SINGLE);prepare();activate();val before=records().toString();save();prepare();activate()

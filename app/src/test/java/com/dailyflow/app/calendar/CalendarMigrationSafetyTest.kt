@@ -53,6 +53,6 @@ class CalendarMigrationSafetyTest {
             old.rawQuery("PRAGMA integrity_check",null).use{assertTrue(it.moveToFirst());assertEquals("ok",it.getString(0))}
         }
         val upgraded=DailyFlowDatabase.open(context,name)
-        try{assertEquals(6,upgraded.openHelper.writableDatabase.version);assertEquals("keep note",upgraded.taskDao().task("SYNTHETIC-old")!!.note);assertEquals(12345L,upgraded.taskDao().dayState("SYNTHETIC-old",LocalDate.ofEpochDay(0))!!.updatedAt);BackupSchema.checkDatabase(upgraded.openHelper.readableDatabase)}finally{upgraded.close()}
+        try{assertEquals(7,upgraded.openHelper.writableDatabase.version);assertEquals("keep note",upgraded.taskDao().task("SYNTHETIC-old")!!.note);assertEquals(12345L,upgraded.taskDao().dayState("SYNTHETIC-old",LocalDate.ofEpochDay(0))!!.updatedAt);BackupSchema.checkDatabase(upgraded.openHelper.readableDatabase)}finally{upgraded.close()}
     }
 }

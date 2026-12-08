@@ -55,10 +55,14 @@ class BackupEndToEndTest {
         }
         var db=DailyFlowDatabase.open(ctx,name);val m=manager(db)
         try {
-            val before=stored(db);assertEquals(6,db.openHelper.readableDatabase.version)
+            val before=stored(db);assertEquals(7,db.openHelper.readableDatabase.version)
             val file=File(ctx.cacheDir,"legacy-$version.dfbackup");val uri=Uri.fromFile(file)
             val receipt=m.export(uri);assertEquals(BackupFormat.sha(file),receipt.sha256)
-            val p=m.preview(uri);assertEquals(1L,p.manifest.counts["tasks"])
+            val p=m.preview(uri)
+            assertEquals(1L,p.manifest.counts["tasks"])
+            assertEquals(4,p.manifest.backupFormatVersion)
+            assertEquals(7,p.manifest.databaseSchemaVersion)
+            assertNull(p.manifest.conflictBundleSha256)
             completeMergedFixture(ctx,db,m,m.restore(p.token,true),clock,reopened={db=it},finish={manager(db).retrySynchronizationResult()})
             val after=stored(db)
             for(t in BackupSchema.tables.filter{it.name !in setOf("tasks","reminder_alarm","reminder_deliveries")})assertEquals(t.name,before[t.name],after[t.name])

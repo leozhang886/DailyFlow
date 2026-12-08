@@ -114,7 +114,8 @@ class FirstDatabaseInitializationTest {
         val db = DailyFlowDatabase.open(ctx)
         try {
             assertEquals(0, db.taskDao().taskCount())
-            assertEquals(6, db.openHelper.readableDatabase.version)
+            assertEquals(7, db.openHelper.readableDatabase.version)
+            BackupSchema.checkDatabase(db.openHelper.readableDatabase)
             assertEquals("COMPLETE", state(ctx).getString("state"))
             assertFalse(DatabaseOpenSafety.currentBlocked(ctx))
             record(ctx, "fresh verified Room")

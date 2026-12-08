@@ -250,7 +250,7 @@ class Independent2BRecurrenceAuditTest {
             assertEquals("legacy-edit", db.taskDao().task(id)?.title)
             assertEquals(completion, db.calendarDao().completed(id, date))
             assertEquals(1, db.taskDao().taskCount())
-            assertEquals(6, db.openHelper.writableDatabase.version)
+            assertEquals(7, db.openHelper.writableDatabase.version)
             BackupSchema.checkDatabase(db.openHelper.writableDatabase)
         }
     }

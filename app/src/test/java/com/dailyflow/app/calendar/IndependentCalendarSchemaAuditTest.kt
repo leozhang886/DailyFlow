@@ -63,15 +63,15 @@ class IndependentCalendarSchemaAuditTest {
             old.execSQL("INSERT INTO recurrence_versions VALUES('audit-legacy',?,'DAILY',2,0,NULL)",arrayOf(day.toEpochDay()))
             old.version = 5
         }
-        val v6 = export(6)
-        val tables = v6.getJSONArray("entities")
+        val v7 = export(7)
+        val tables = v7.getJSONArray("entities")
         val tableProof = JSONArray()
         repeat(2) {
             val migrated = DailyFlowDatabase.open(context,name)
             try {
                 val sql = migrated.openHelper.readableDatabase
-                assertEquals(6,sql.version)
-                assertEquals(listOf(listOf(v6.getString("identityHash"))),rows(sql,"SELECT identity_hash FROM room_master_table WHERE id=42"))
+                assertEquals(7,sql.version)
+                assertEquals(listOf(listOf(v7.getString("identityHash"))),rows(sql,"SELECT identity_hash FROM room_master_table WHERE id=42"))
                 val expectedNames = (0 until tables.length()).map { tables.getJSONObject(it).getString("tableName") }.toSet()
                 assertEquals(expectedNames,rows(sql,"SELECT name FROM sqlite_master WHERE type='table'").flatten()
                     .filterNot { it in setOf("room_master_table","sqlite_sequence","android_metadata","room_table_modification_log") }.toSet())
@@ -120,7 +120,7 @@ class IndependentCalendarSchemaAuditTest {
                 assertEquals(CalendarDayType.UNKNOWN,CalendarRepository(migrated).classify(day).type)
             } finally { migrated.close() }
         }
-        proof("v5-actual-v6",JSONObject().put("verifiedTablesAcrossTwoOpens",tableProof).put("identity",v6.getString("identityHash")))
+        proof("v5-actual-v7",JSONObject().put("verifiedTablesAcrossTwoOpens",tableProof).put("identity",v7.getString("identityHash")))
     }
 
     @Test fun calendarAtomicUpdateRetainsHistoricalFieldsAndTrustedSource() = runBlocking {

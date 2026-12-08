@@ -217,7 +217,13 @@ class Independent2ACalendarAuditTest {
             }
             assertThrows(CalendarFailure::class.java) { CalendarPackageImports.previewFile(interrupted) }
             assertTrue(closed)
-            try { repo.preview(data.inputStream()); fail("v6 cannot save v2 data") } catch (_: CalendarFailure) { }
+            val pending = repo.preview(data.inputStream())
+            assertEquals(CalendarSourceConfirmation.PENDING, pending.verification.source)
+            assertEquals(CalendarActivationStatus.INACTIVE, pending.verification.activation)
+            try {
+                repo.import(pending.token, sourceConfirmed = false)
+                fail("Preview must not commit without source confirmation")
+            } catch (_: CalendarFailure) { }
             assertEquals(prior, db.calendarDao().year(2026))
             assertEquals(priorDataset, db.calendarDao().dataset(prior.activeDatasetId))
             assertEquals(days, db.calendarDao().days(prior.activeDatasetId))

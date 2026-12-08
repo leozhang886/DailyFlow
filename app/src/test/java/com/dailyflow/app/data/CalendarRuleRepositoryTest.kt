@@ -192,7 +192,7 @@ class CalendarRuleRepositoryTest {
                 assertTrue(row.completed)
                 assertEquals("CN-MAINLAND", reopened.taskDao().rule(id)!!.calendarRegion)
                 assertEquals(Frequency.HOLIDAY_PERIOD, row.recurrence!!.frequency)
-                assertEquals(6, reopened.openHelper.writableDatabase.version)
+                assertEquals(7, reopened.openHelper.writableDatabase.version)
             } finally { reopened.close() }
         } finally { app.deleteDatabase(name) }
     }

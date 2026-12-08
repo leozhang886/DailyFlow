@@ -31,7 +31,16 @@ class BackupFormatTest {
     @Test fun emptyDatabaseRoundTripsAllTenTables()=runBlocking {
         val zip=archive();val read=BackupFormat.unpack(zip,File(folder,"unpacked"));var rows=0
         val counts=BackupFormat.readRows(read.data,read.manifest){_,_->rows++}
-        assertEquals(14,counts.size);assertEquals(0,rows);assertEquals(0L,read.manifest.total);assertEquals(2,read.manifest.backupFormatVersion);assertEquals(6,read.manifest.databaseSchemaVersion)
+        val expected = BackupSchema.v6Tables.map { it.name }.toSet() +
+            setOf("personal_day_overrides", "history_adjustment_events")
+        assertEquals(16, counts.size)
+        assertEquals(expected.associateWith { 0L }, counts)
+        assertEquals(0, rows)
+        assertEquals(0L, read.manifest.total)
+        assertEquals(4, read.manifest.backupFormatVersion)
+        assertEquals(7, read.manifest.databaseSchemaVersion)
+        assertNull(read.manifest.conflictBundleSha256)
+        assertNull(read.conflicts)
     }
     @Test fun unicodeNotesAndLargeSortValuesRemainExact()=runBlocking {
         db.taskDao().insertTask(TaskEntity("unicode","你好🙂","中文\n日本語\tالعربية\\\"",LocalDate.of(2026,11,3),sortOrder=Long.MIN_VALUE,createdAt=1,updatedAt=2))

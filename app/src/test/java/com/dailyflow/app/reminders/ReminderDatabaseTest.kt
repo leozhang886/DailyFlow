@@ -54,7 +54,7 @@ class ReminderDatabaseTest {
             old.version=4
         }
         db.close();db=DailyFlowDatabase.open(ctx,name)
-        assertEquals(6,db.openHelper.writableDatabase.version)
+        assertEquals(7,db.openHelper.writableDatabase.version)
         before.forEach{(table,rows)->assertEquals(table,rows,dump(db.openHelper.readableDatabase,table))}
         assertTrue(db.reminderDao().rules().isEmpty())
         assertTrue(db.reminderDao().overrides().isEmpty())

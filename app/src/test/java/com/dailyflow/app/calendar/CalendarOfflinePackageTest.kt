@@ -174,14 +174,17 @@ class CalendarOfflinePackageTest {
             assertEquals(CalendarImportAction.SELECT_VERSION, candidate.action)
             assertEquals(old.datasetId, candidate.previousDatasetId)
             assertTrue(candidate.changedDays > 0)
+            val pending = repo.preview(asset(2026))
+            assertEquals(candidate.candidate.datasetId, pending.datasetId)
+            assertEquals(CalendarSourceConfirmation.PENDING, pending.verification.source)
+            assertEquals(CalendarActivationStatus.INACTIVE, pending.verification.activation)
             try {
-                repo.preview(asset(2026))
-                fail("v6 cannot activate a v2 package")
-            } catch (_: CalendarFailure) {
-                assertEquals(before, db.calendarDao().year(2026))
-                assertEquals(beforeRows, db.calendarDao().days(old.datasetId))
-                assertNull(db.calendarDao().dataset(candidate.candidate.datasetId))
-            }
+                repo.import(pending.token, sourceConfirmed = false)
+                fail("Manual preview must not activate a year without source confirmation")
+            } catch (_: CalendarFailure) { }
+            assertEquals(before, db.calendarDao().year(2026))
+            assertEquals(beforeRows, db.calendarDao().days(old.datasetId))
+            assertNull(db.calendarDao().dataset(pending.datasetId))
         }
     }
 
