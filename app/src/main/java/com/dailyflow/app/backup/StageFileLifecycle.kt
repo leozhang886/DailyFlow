@@ -87,26 +87,34 @@ internal class StageFileLifecycle private constructor(
                 }
                 db.rawQuery("PRAGMA integrity_check", null).use { requireBackup(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) }
                 db.rawQuery("PRAGMA foreign_key_check", null).use { requireBackup(!it.moveToFirst()) }
-                requireBackup(db.version == 6)
+                requireBackup(db.version in maxOf(6, manifest.databaseSchemaVersion)..com.dailyflow.app.data.SchemaContracts.currentVersion)
                 db.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use {
-                    requireBackup(it.moveToFirst() && it.getString(0) == com.dailyflow.app.data.SchemaContracts.currentIdentity && !it.moveToNext())
+                    requireBackup(it.moveToFirst() && it.getString(0) == com.dailyflow.app.data.SchemaContracts.identity(db.version) && !it.moveToNext())
                 }
                 val actual = mutableSetOf<String>()
                 db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use {
                     while (it.moveToNext()) actual.add(it.getString(0))
                 }
+                val stageTables = BackupSchema.tablesFor(db.version)
                 requireBackup(actual - setOf("android_metadata", "room_master_table", "room_table_modification_log", "sqlite_sequence") ==
-                    BackupSchema.tables.map { it.name }.toSet())
-                BackupSchema.checkColumns { db.rawQuery(it,null) }
+                    stageTables.map { it.name }.toSet())
+                BackupSchema.checkColumns(db.version) { db.rawQuery(it,null) }
                 for (table in tables) {
                     db.rawQuery("SELECT count(*) FROM `${table.name}`", null).use {
                         requireBackup(it.moveToFirst() && it.getLong(0) == manifest.counts.getValue(table.name))
                     }
                 }
+                for(table in stageTables.filter{it.name !in tables.map{t->t.name}})db.rawQuery("SELECT count(*) FROM `${table.name}`",null).use{requireBackup(it.moveToFirst() && it.getLong(0)==0L)}
                 if(manifest.databaseSchemaVersion==5) {
-                    for(table in BackupSchema.tables.filter{it.name !in tables.map{t->t.name}})db.rawQuery("SELECT count(*) FROM `${table.name}`",null).use{requireBackup(it.moveToFirst() && it.getLong(0)==0L)}
                     db.rawQuery("SELECT 1 FROM tasks WHERE stoppedFrom IS NOT NULL LIMIT 1",null).use{requireBackup(!it.moveToFirst())}
                     for(table in listOf("recurrence_rules","recurrence_versions"))db.rawQuery("SELECT 1 FROM $table WHERE monthDay IS NOT NULL OR monthOfYear IS NOT NULL OR missingDayPolicy IS NULL OR missingDayPolicy!='SKIP' OR calendarRegion IS NOT NULL LIMIT 1",null).use{requireBackup(!it.moveToFirst())}
+                }
+                if (db.version >= 7 && manifest.databaseSchemaVersion < 7) {
+                    for (check in listOf("calendar_datasets WHERE formatVersion!=1 OR holidayPeriodsJson IS NOT NULL",
+                        "calendar_days WHERE statutoryHoliday IS NOT NULL", "task_exceptions WHERE occurrenceMode IS NOT NULL",
+                        "reminder_alarm WHERE decisionStamp IS NOT NULL")) {
+                        db.rawQuery("SELECT 1 FROM $check LIMIT 1", null).use { requireBackup(!it.moveToFirst()) }
+                    }
                 }
                 var activeTable: BackupTable? = null
                 var cursor: Cursor? = null

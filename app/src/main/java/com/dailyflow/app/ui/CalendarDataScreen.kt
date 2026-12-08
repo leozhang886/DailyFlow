@@ -18,12 +18,18 @@ import com.dailyflow.app.calendar.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 
 data class InstalledCalendar(val year:CalendarYearEntity,val dataset:CalendarDatasetEntity)
 data class CalendarDataState(val busy:Boolean=false,val preview:CalendarPreview?=null,val error:String?=null,val message:String?=null)
 class CalendarDataViewModel(private val repository:CalendarRepository,private val resolver:ContentResolver):ViewModel() {
     private val mutable=MutableStateFlow(CalendarDataState());val state=mutable.asStateFlow()
+    fun observePersonalDay(date: LocalDate) = repository.personal.observeDay(date)
+    fun savePersonalDay(date: LocalDate, mode: PersonalDayMode, confirmPast: Boolean) = operation {
+        val changed = repository.personal.setDay(date, mode, confirmPast)
+        mutable.value = state.value.copy(message = if (changed) "个人日期安排已保存。" else "该日期安排保持原样。")
+    }
     val installed=repository.years.map{years->years.map{InstalledCalendar(it,checkNotNull(repository.dataset(it.activeDatasetId)))}}
         .flowOn(Dispatchers.IO).map{PlanningList(it,false)}.catch{emit(PlanningList(loading=false,error=true))}
         .stateIn(viewModelScope,SharingStarted.WhileSubscribed(5000),PlanningList())
@@ -36,6 +42,10 @@ class CalendarDataViewModel(private val repository:CalendarRepository,private va
         mutable.value=state.value.copy(preview=null)
         val next=withContext(Dispatchers.IO){val input=resolver.openInputStream(uri)?:throw CalendarFailure("无法读取所选本地文件");repository.preview(input)}
         mutable.value=state.value.copy(preview=next)
+    }
+    fun previewBuiltIn(year: Int) = operation {
+        mutable.value = state.value.copy(preview = null)
+        mutable.value = state.value.copy(preview = repository.previewBuiltIn(year))
     }
     fun confirm(sourceConfirmed:Boolean){val p=state.value.preview?:return;operation {
         val result=repository.import(p.token,sourceConfirmed)
@@ -57,9 +67,15 @@ internal fun CalendarDataPanel(model:CalendarDataViewModel,onBack:()->Unit) {
         Text("年度日历数据",style=MaterialTheme.typography.headlineSmall)
         Text("仅从本地文件导入。未安装或未确认的年份显示未知，不按星期猜测调休。")
         Button(onClick={pick.launch(arrayOf("application/json","text/plain","application/octet-stream"))},enabled=!state.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("calendarPick")){Text("选择年度日历文件")}
+        for (year in CalendarPackageImports.builtInYears.sorted()) {
+            OutlinedButton(onClick = { model.previewBuiltIn(year) }, enabled = !state.busy,
+                modifier = Modifier.testTag("builtInCalendar" + year)) { Text("预览内置 " + year + " 年日历") }
+        }
         if(state.busy)LinearProgressIndicator(Modifier.fillMaxWidth())
         state.error?.let{NoticeCard(it,error=true)};state.message?.let{NoticeCard(it)}
+        PersonalDayPanel(model, state.busy)
         state.preview?.let{p->
+            val reviewed = p.verification.source == CalendarSourceConfirmation.BUILTIN_REVIEWED
             Card(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                 Text("导入预览：${p.calendar.year}年",style=MaterialTheme.typography.titleLarge)
                 Text("版本：${p.calendar.dataVersion}；日期：${p.calendar.days.size}天；变化：${p.changedDays}天")
@@ -67,8 +83,9 @@ internal fun CalendarDataPanel(model:CalendarDataViewModel,onBack:()->Unit) {
                 CalendarSources(p.calendar.sourceRefs)
                 Text("内容校验码：${p.datasetId}")
                 Text("校验码只证明内容完整，不能代替核对官方来源。")
-                Row{Checkbox(checked=confirmed,onCheckedChange={confirmed=it},enabled=!state.busy,modifier=Modifier.testTag("calendarConfirmSource"));Text("我已核对来源和年度安排",Modifier.padding(top=12.dp))}
-                Button(onClick={model.confirm(confirmed)},enabled=confirmed&&!state.busy,modifier=Modifier.testTag("calendarImport")){Text("确认导入")}
+                if (reviewed) Text("内置来源与文件已通过校验，当前为预览。")
+                else Row{Checkbox(checked=confirmed,onCheckedChange={confirmed=it},enabled=!state.busy,modifier=Modifier.testTag("calendarConfirmSource"));Text("我已核对来源和年度安排",Modifier.padding(top=12.dp))}
+                Button(onClick={model.confirm(confirmed)},enabled=(reviewed||confirmed)&&!state.busy,modifier=Modifier.testTag("calendarImport")){Text("确认导入")}
                 TextButton(onClick=model::discard,enabled=!state.busy){Text("取消预览")}
             }}
         }
@@ -85,6 +102,57 @@ internal fun CalendarDataPanel(model:CalendarDataViewModel,onBack:()->Unit) {
         }}}
     }}
 }
+
+@Composable
+private fun PersonalDayPanel(model: CalendarDataViewModel, busy: Boolean) {
+    var dayText by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
+    var datePicker by rememberSaveable { mutableStateOf(false) }
+    var pastAction by rememberSaveable { mutableStateOf<String?>(null) }
+    val date = remember(dayText) { LocalDate.parse(dayText) }
+    val value by remember(date) { model.observePersonalDay(date) }.collectAsState(initial = null)
+
+    fun title(mode: PersonalDayMode) = when (mode) {
+        PersonalDayMode.AS_WORKDAY -> "个人工作日"
+        PersonalDayMode.AS_REST_DAY -> "个人休息日"
+        PersonalDayMode.CLEAR -> "遵循官方分类"
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("个人日期安排", style = MaterialTheme.typography.titleMedium)
+            Text(dayText + " · " + title(PersonalDayMode.fromStored(value?.mode) ?: PersonalDayMode.CLEAR))
+            Text("只调整工作日和休息日资格。官方假期与法定节日标记独立保留。")
+            TextButton(onClick = { datePicker = true }, enabled = !busy, modifier = Modifier.testTag("personalCalendarPick")) {
+                Text("选择日期")
+            }
+            for (mode in PersonalDayMode.entries) {
+                TextButton(
+                    onClick = {
+                        if (date < LocalDate.now()) pastAction = mode.name
+                        else model.savePersonalDay(date, mode, confirmPast = false)
+                    },
+                    enabled = !busy,
+                    modifier = Modifier.testTag("personalCalendar" + mode.name),
+                ) { Text(title(mode)) }
+            }
+        }
+    }
+    if (datePicker) CalendarDialog(date, { datePicker = false }) {
+        dayText = it.toString(); datePicker = false
+    }
+    PersonalDayMode.fromStored(pastAction)?.let { mode ->
+        AlertDialog(
+            onDismissRequest = { pastAction = null },
+            title = { Text("调整过去日期？") },
+            text = { Text(dayText + " · " + title(mode) + "。系统会保存此次调整和原有完成历史。") },
+            confirmButton = { TextButton(onClick = {
+                pastAction = null
+                model.savePersonalDay(date, mode, confirmPast = true)
+            }) { Text("确认调整") } },
+            dismissButton = { TextButton(onClick = { pastAction = null }) { Text("取消") } },
+        )
+    }
+}
+
 @Composable private fun CalendarSources(sources:List<CalendarSource>){sources.forEach{s->
     Text(s.title);Text(s.issuer+" · "+s.documentNumber+" · "+s.publishedOn);Text(s.url)
 }}

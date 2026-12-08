@@ -30,7 +30,10 @@ class ReminderSnapshot(
         if (ex?.deleted == true || statesByKey[key]?.completed == true) return null
         val version = versionsById[task.id]?.filter { it.effectiveFrom <= key.date }?.maxByOrNull { it.effectiveFrom }
         val rule = version?.toDomain() ?: rulesById[task.id]?.toDomain()
-        if (!RecurrenceEngine.occursOn(version?.effectiveFrom ?: task.startDate, rule, key.date) && ex == null) return null
+        // The legacy alarm cannot prove which calendar generation selected an imported rule.
+        if (rule?.frequency?.usesCalendar == true) return null
+        val forced = ex != null && ex.occurrenceMode != OccurrenceOverride.FOLLOW_RULE.name
+        if (!RecurrenceEngine.occursOn(version?.effectiveFrom ?: task.startDate, rule, key.date) && !forced) return null
         val setting = overrideByKey[key]?.setting() ?: configById[task.id]?.setting() ?: return null
         if (!setting.enabled || setting.minute !in 0..1439) return null
         val local = key.date.plusDays(setting.offsetDays.toLong()).atTime(setting.minute / 60, setting.minute % 60)

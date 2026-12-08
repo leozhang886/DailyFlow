@@ -51,6 +51,20 @@ object CalendarFormat {
             .name("referenceSha256").value(s.referenceSha256).endObject()};endArray()
     }
     fun sourcesJson(sources:List<CalendarSource>):String=StringWriter().also{out->JsonWriter(out).use{it.sources(sources)}}.toString()
+    private fun JsonWriter.periods(value: List<CalendarHolidayPeriod>) {
+        beginArray()
+        for (period in value.sortedWith(compareBy({ it.startDate }, { it.endDate }, { it.periodId }))) {
+            beginObject().name("periodId").value(period.periodId).name("title").value(period.title)
+                .name("startDate").value(period.startDate.toString()).name("endDate").value(period.endDate.toString())
+                .name("evidenceRef").value(period.evidenceRef).endObject()
+        }
+        endArray()
+    }
+    fun periodsJson(value: List<CalendarHolidayPeriod>): String =
+        StringWriter().also { text -> JsonWriter(text).use { it.periods(value) } }.toString()
+    fun decodePeriods(text: String): List<CalendarHolidayPeriod> = JsonReader(StringReader(text)).use { reader ->
+        readPeriods(reader).also { calendarRequire(reader.peek() == JsonToken.END_DOCUMENT) }
+    }
     private fun payload(value:AnnualCalendar,checksum:String?=null):ByteArray=StringWriter().also{out->JsonWriter(out).use{w->
         w.beginObject().name("formatVersion").value(value.formatVersion.toLong()).name("region").value(value.region).name("year").value(value.year.toLong())
             .name("dataVersion").value(value.dataVersion).name("synthetic").value(value.synthetic).name("sourceRefs");w.sources(value.sourceRefs)
@@ -60,13 +74,7 @@ object CalendarFormat {
             w.endObject()
         };w.endArray()
         if (value.formatVersion == 2) {
-            w.name("periods").beginArray()
-            for (period in checkNotNull(value.periods).sortedWith(compareBy({ it.startDate }, { it.endDate }, { it.periodId }))) {
-                w.beginObject().name("periodId").value(period.periodId).name("title").value(period.title)
-                    .name("startDate").value(period.startDate.toString()).name("endDate").value(period.endDate.toString())
-                    .name("evidenceRef").value(period.evidenceRef).endObject()
-            }
-            w.endArray()
+            w.name("periods").periods(checkNotNull(value.periods))
         }
         if(checksum!=null)w.name("payloadSha256").value(checksum)
         w.endObject()

@@ -209,7 +209,8 @@ internal object FirstDatabaseInitialization {
         fun verifyAndComplete(db: SupportSQLiteDatabase, fault: (String) -> Unit) {
             record(context, operation, number, State.VERIFYING, originals)
             fault("first-init-before-verification")
-            requireBackup(db.version == 6 && File(checkNotNull(db.path)).canonicalFile == context.getDatabasePath(DEFAULT).canonicalFile)
+            requireBackup(db.version == com.dailyflow.app.data.SchemaContracts.currentVersion &&
+                File(checkNotNull(db.path)).canonicalFile == context.getDatabasePath(DEFAULT).canonicalFile)
             BackupSchema.checkDatabase(db)
             db.query("PRAGMA integrity_check").use {
                 requireBackup(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext())

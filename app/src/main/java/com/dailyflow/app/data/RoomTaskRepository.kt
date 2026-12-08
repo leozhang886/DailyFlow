@@ -3,6 +3,9 @@ package com.dailyflow.app.data
 import androidx.room.withTransaction
 import com.dailyflow.app.calendar.CalendarClassification
 import com.dailyflow.app.calendar.CalendarRepository
+import com.dailyflow.app.calendar.HistoryAction
+import com.dailyflow.app.calendar.HistoryAdjustments
+import com.dailyflow.app.calendar.PersonalDayMode
 import com.dailyflow.app.reminders.ReminderRepository
 import com.dailyflow.app.reminders.ReminderDeviceClock
 import com.dailyflow.app.domain.*
@@ -13,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 class RoomTaskRepository internal constructor(
     private val database: DailyFlowDatabase,
@@ -27,14 +31,18 @@ class RoomTaskRepository internal constructor(
     private val reminders = ReminderRepository(database, clock)
     private val calendars = CalendarRepository(database, clock)
 
-    private suspend fun classification(date: LocalDate): CalendarClassification =
-        calendarFixture?.invoke(date) ?: calendars.classify(date)
-
-    private fun exceptionOverride(present: Boolean, deleted: Boolean?) = when {
-        deleted == true -> OccurrenceOverride.SKIP
-        present -> OccurrenceOverride.FORCE
-        else -> OccurrenceOverride.FOLLOW_RULE
+    private suspend fun classification(date: LocalDate): CalendarClassification {
+        val official = calendarFixture?.invoke(date) ?: calendars.classify(date)
+        val personal = PersonalDayMode.fromStored(database.calendarUserDao().day(date)?.mode)?.role
+        return official.copy(personalWorkStatus = personal ?: official.personalWorkStatus)
     }
+
+    private fun exceptionOverride(present: Boolean, deleted: Boolean?, mode: String?) =
+        mode?.let(OccurrenceOverride::valueOf) ?: when {
+            deleted == true -> OccurrenceOverride.SKIP
+            present -> OccurrenceOverride.FORCE
+            else -> OccurrenceOverride.FOLLOW_RULE
+        }
 
     private suspend fun resolveDay(rows: List<DailyTaskRow>, date: LocalDate): List<TaskOccurrence> {
         val today = LocalDate.now(clock)
@@ -42,7 +50,7 @@ class RoomTaskRepository internal constructor(
         return rows.mapNotNull { row ->
             val rule = row.rule?.toDomain()
             val qualified = RecurrenceEngine.qualification(OccurrenceContext(row.task.startDate, row.ruleAnchor,
-                row.task.stoppedFrom, exceptionOverride(row.exceptionId != null, row.exceptionDeleted), row.dayCompleted == true),
+                row.task.stoppedFrom, exceptionOverride(row.exceptionId != null, row.exceptionDeleted, row.exceptionOccurrenceMode), row.dayCompleted == true),
                 rule, date, today, calendar)
             if (qualified == OccurrenceQualification.NO_MATCH) return@mapNotNull null
             TaskOccurrence(row.task.id,date,if(row.dayCompleted==true)row.completedTitle?:row.titleOverride?:row.task.title else row.titleOverride?:row.task.title,
@@ -58,11 +66,12 @@ class RoomTaskRepository internal constructor(
 
     override fun observePlannedDay(date: LocalDate): Flow<List<TaskOccurrence>> {
         val rows = dao.observeDayCandidates(date)
-        val projection = if (calendarRuleEditingEnabled) {
-            combine(rows, dao.observeCalendarSignal()) { _, _ -> Unit }
-                .map { database.withTransaction { resolveDay(dao.getDayCandidates(date), date) } }
-        } else rows.map { resolveDay(it, date) }
-        return projection.distinctUntilChanged()
+        return combine(rows, dao.observeCalendarSignal(), dao.observePersonalDateSignal(date)) { candidates, _, _ -> candidates }
+            .map { candidates ->
+                if (candidates.any { it.rule?.frequency?.usesCalendar == true }) {
+                    database.withTransaction { resolveDay(dao.getDayCandidates(date), date) }
+                } else resolveDay(candidates, date)
+            }.distinctUntilChanged()
     }
 
     override fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>> =
@@ -100,9 +109,77 @@ class RoomTaskRepository internal constructor(
         preserveCompletedContent(taskId)
         val exception=requireNotNull(dao.exception(taskId,date)) { "该日例外已变化，请刷新" }
         require(exception.deleted==restoreDeleted) { "该日例外已变化，请刷新" }
-        if(restoreDeleted)dao.saveException(exception.copy(deleted=false,updatedAt=clock.millis()))
+        if(restoreDeleted)dao.saveException(exception.copy(deleted=false,updatedAt=clock.millis(),
+            occurrenceMode=exception.occurrenceMode?.let { OccurrenceOverride.FORCE.name }))
         else dao.deleteException(taskId,date)
+        recordTaskHistory(taskId, date, if (restoreDeleted) HistoryAction.FORCE_TASK_DAY else HistoryAction.CLEAR_TASK_EXCEPTION,
+            exceptionValue(exception), exceptionValue(dao.exception(taskId, date)))
         bumpRevision(task)
+    }
+
+    suspend fun setOccurrenceOverride(taskId: String, date: LocalDate, mode: OccurrenceOverride,
+                                      confirmPast: Boolean = false): Boolean = database.withTransaction {
+        require(date.year in 1..9999 && (date >= LocalDate.now(clock) || confirmPast)) { "历史日期需要明确确认" }
+        val task = requireNotNull(dao.task(taskId)) { "任务不存在" }
+        require(dao.rule(taskId) != null && date >= task.startDate &&
+            (task.stoppedFrom == null || date < task.stoppedFrom)) { "该日期不在重复系列的活动范围" }
+        require(dao.dayState(taskId, date)?.completed != true) { "已完成记录受保护" }
+        val old = dao.exception(taskId, date)
+        if (exceptionOverride(old != null, old?.deleted, old?.occurrenceMode) == mode) return@withTransaction false
+        val value = (old ?: TaskExceptionEntity(taskId, date, updatedAt = 0)).copy(
+            deleted = mode == OccurrenceOverride.SKIP, occurrenceMode = mode.name, updatedAt = clock.millis())
+        if (mode == OccurrenceOverride.FOLLOW_RULE && value.titleOverride == null && value.noteOverride == null &&
+            !value.timeOverridden && value.priorityOverride == null && database.reminderDao().override(taskId, date) == null) {
+            dao.deleteException(taskId, date)
+        } else dao.saveException(value)
+        val action = when (mode) {
+            OccurrenceOverride.FORCE -> HistoryAction.FORCE_TASK_DAY
+            OccurrenceOverride.SKIP -> HistoryAction.SKIP_TASK_DAY
+            OccurrenceOverride.FOLLOW_RULE -> HistoryAction.CLEAR_TASK_EXCEPTION
+        }
+        recordTaskHistory(taskId, date, action, exceptionValue(old), exceptionValue(dao.exception(taskId, date)))
+        bumpRevision(task)
+        true
+    }
+
+    private fun exceptionValue(row: TaskExceptionEntity?): JSONObject? = row?.let {
+        JSONObject().put("mode", exceptionOverride(true, it.deleted, it.occurrenceMode).name)
+            .put("title", it.titleOverride ?: JSONObject.NULL).put("note", it.noteOverride ?: JSONObject.NULL)
+            .put("timeOverridden", it.timeOverridden).put("minute", it.scheduledMinuteOverride ?: JSONObject.NULL)
+            .put("priority", it.priorityOverride?.name ?: JSONObject.NULL)
+    }
+
+    private suspend fun completionValue(taskId: String, date: LocalDate): JSONObject? {
+        val fact = dao.dayState(taskId, date)
+        val saved = database.calendarDao().completed(taskId, date)
+        if (fact == null && saved == null) return null
+        return JSONObject().put("completed", fact?.completed == true)
+            .put("completedAt", saved?.completedAt ?: fact?.updatedAt ?: JSONObject.NULL)
+            .put("title", saved?.title ?: JSONObject.NULL).put("note", saved?.note ?: JSONObject.NULL)
+            .put("minute", saved?.scheduledMinute ?: JSONObject.NULL).put("priority", saved?.priority ?: JSONObject.NULL)
+            .put("capturedAt", saved?.capturedAt ?: JSONObject.NULL).put("origin", saved?.origin ?: JSONObject.NULL)
+            .put("calendarDatasetId", saved?.calendarDatasetId ?: JSONObject.NULL)
+    }
+
+    private suspend fun editorialValue(taskId: String, date: LocalDate): JSONObject? {
+        val task = dao.task(taskId) ?: return null
+        val day = dao.exception(taskId, date)
+        val reminder = database.reminderDao().override(taskId, date)
+        val value = JSONObject().put("date", date.toString())
+            .put("title", day?.titleOverride ?: task.title)
+            .put("note", day?.noteOverride ?: task.note)
+            .put("minute", (if (day?.timeOverridden == true) day.scheduledMinuteOverride else task.scheduledMinute) ?: JSONObject.NULL)
+            .put("priority", (day?.priorityOverride ?: task.priority).name)
+        if (reminder != null) value.put("reminder", JSONObject().put("enabled", reminder.enabled)
+            .put("minute", reminder.minute).put("offsetDays", reminder.offsetDays))
+        return value
+    }
+
+    private suspend fun recordTaskHistory(taskId: String, date: LocalDate, action: HistoryAction,
+                                          before: JSONObject?, after: JSONObject?) {
+        if (date < LocalDate.now(clock)) {
+            HistoryAdjustments.record(database.calendarUserDao(), date, taskId, action, before, after, clock.millis())
+        }
     }
     private suspend fun bumpRevision(task: TaskEntity) {
         check(task.stateRevision<Long.MAX_VALUE)
@@ -116,7 +193,7 @@ class RoomTaskRepository internal constructor(
         val today = LocalDate.now(clock)
         val calendar = if (date >= today && rule?.frequency?.usesCalendar == true) classification(date) else null
         val context = OccurrenceContext(task.startDate, version?.effectiveFrom ?: task.startDate, task.stoppedFrom,
-            exceptionOverride(ex != null, ex?.deleted), dao.dayState(id, date)?.completed == true)
+            exceptionOverride(ex != null, ex?.deleted, ex?.occurrenceMode), dao.dayState(id, date)?.completed == true)
         return RecurrenceEngine.qualification(context, rule, date, today, calendar) == OccurrenceQualification.MATCH
     }
 
@@ -181,6 +258,8 @@ class RoomTaskRepository internal constructor(
     }
 
     override suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope) = database.withTransaction {
+        val historical = scope == EditScope.SINGLE && occurrenceDate < LocalDate.now(clock)
+        val before = if (historical) editorialValue(taskId, occurrenceDate) else null
         preserveCompletedContent(taskId)
         draft.validate(allowOutOfRuleDate = scope == EditScope.SINGLE)
         requireOccurrence(taskId, occurrenceDate)
@@ -191,8 +270,10 @@ class RoomTaskRepository internal constructor(
         require(draft.rule == rule) { "本阶段不修改既有重复规则" }
         if (rule != null) require(draft.date == if (scope == EditScope.SINGLE) occurrenceDate else task.startDate) { "重复任务日期在本阶段保持固定" }
         if (rule != null && scope == EditScope.SINGLE) {
-            dao.saveException(TaskExceptionEntity(taskId, occurrenceDate, titleOverride = draft.title.trim(), noteOverride = draft.note,
-                updatedAt = clock.millis(), scheduledMinuteOverride = draft.scheduledMinute, timeOverridden = true, priorityOverride = draft.priority))
+            val previous = dao.exception(taskId, occurrenceDate) ?: TaskExceptionEntity(taskId, occurrenceDate, updatedAt = 0)
+            dao.saveException(previous.copy(titleOverride = draft.title.trim(), noteOverride = draft.note,
+                updatedAt = clock.millis(), scheduledMinuteOverride = draft.scheduledMinute, timeOverridden = true,
+                priorityOverride = draft.priority))
         } else {
             val oldState = if (rule == null && draft.date != task.startDate) dao.dayState(taskId, task.startDate) else null
             dao.updateTask(task.copy(title = draft.title.trim(), note = draft.note, startDate = draft.date,
@@ -204,6 +285,8 @@ class RoomTaskRepository internal constructor(
         }
         if (draft.reminderEdited || (draft.reminder != null && draft.reminder != currentReminder))
             reminders.save(taskId, if (rule != null && scope == EditScope.SINGLE) occurrenceDate else draft.date, scope, rule != null, draft.reminder)
+        if (historical) recordTaskHistory(taskId, occurrenceDate, HistoryAction.EDIT_TASK_DAY,
+            before, editorialValue(taskId, if (rule == null) draft.date else occurrenceDate))
     }
 
     private fun hasProtectedHistory(taskId:String):Boolean=database.openHelper.readableDatabase.query(
@@ -215,13 +298,22 @@ class RoomTaskRepository internal constructor(
 
     override suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean) = database.withTransaction {
         requireOccurrence(taskId, date)
+        if ((dao.dayState(taskId, date)?.completed ?: false) == completed) return@withTransaction
+        val past = date < LocalDate.now(clock)
+        if (past) preserveCompletedContent(taskId)
+        val before = if (past) completionValue(taskId, date) else null
         writeCompletion(taskId, date, completed)
+        if (past) recordTaskHistory(taskId, date, if (completed) HistoryAction.COMPLETE_TASK_DAY else HistoryAction.UNDO_TASK_DAY,
+            before, completionValue(taskId, date))
     }
 
     override suspend fun completeFromSnapshot(taskId: String, date: LocalDate, expectedCompleted: Boolean,
         expectedRevision: Long, target: Boolean, today: () -> LocalDate): CompletionResult = database.withTransaction {
         if (date != today()) return@withTransaction CompletionResult.EXPIRED
         val task = dao.task(taskId) ?: return@withTransaction CompletionResult.MISSING
+        val frequency = dao.version(taskId, date)?.frequency ?: dao.rule(taskId)?.frequency
+        // Old widget snapshots have no calendar or personal-day generation proof.
+        if (frequency?.usesCalendar == true) return@withTransaction CompletionResult.STALE
         if (!occurrenceValid(taskId,date)) return@withTransaction CompletionResult.MISSING
         val actual = dao.dayState(taskId, date)?.completed ?: false
         if (task.stateRevision != expectedRevision || actual != expectedCompleted || target == expectedCompleted)
@@ -250,6 +342,8 @@ class RoomTaskRepository internal constructor(
     }
 
     override suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope) = database.withTransaction {
+        val historical = scope == EditScope.SINGLE && date < LocalDate.now(clock)
+        val before = if (historical) editorialValue(taskId, date) else null
         preserveCompletedContent(taskId)
         val cleanTitle = title.trim()
         validateContent(cleanTitle, note)
@@ -262,6 +356,7 @@ class RoomTaskRepository internal constructor(
             dao.saveException((previous ?: TaskExceptionEntity(taskId, date, updatedAt = clock.millis())).copy(
                 titleOverride = cleanTitle, noteOverride = note, updatedAt = clock.millis()))
         }
+        if (historical) recordTaskHistory(taskId, date, HistoryAction.EDIT_TASK_DAY, before, editorialValue(taskId, date))
     }
 
     override suspend fun delete(taskId: String, date: LocalDate, scope: EditScope) = database.withTransaction {
@@ -269,16 +364,23 @@ class RoomTaskRepository internal constructor(
         preserveCompletedContent(taskId)
         if (scope == EditScope.SERIES || dao.rule(taskId) == null) {
             if (scope == EditScope.SINGLE) requireOccurrence(taskId, date)
+            val historical = scope == EditScope.SINGLE && date < LocalDate.now(clock)
+            val before = if (historical) editorialValue(taskId, date) else null
             if(dao.rule(taskId)!=null || hasProtectedHistory(taskId)) {
                 val boundary=LocalDate.now(clock)
                 dao.updateTask(existing.copy(stoppedFrom=existing.stoppedFrom?.let{minOf(it,boundary)}?:boundary,
                     stateRevision=Math.addExact(existing.stateRevision,1),updatedAt=clock.millis()))
             } else dao.deleteTask(taskId)
+            if (historical) recordTaskHistory(taskId, date, HistoryAction.SKIP_TASK_DAY, before, null)
         } else {
             requireOccurrence(taskId, date)
             require(dao.dayState(taskId,date)?.completed!=true) { "已完成记录受保护，请先明确撤销完成" }
-            dao.saveException(TaskExceptionEntity(taskId, date, deleted = true, updatedAt = clock.millis()))
+            val before = dao.exception(taskId, date)
+            dao.saveException(TaskExceptionEntity(taskId, date, deleted = true, updatedAt = clock.millis(),
+                occurrenceMode = OccurrenceOverride.SKIP.name))
             dao.deleteDayState(taskId, date)
+            recordTaskHistory(taskId, date, HistoryAction.SKIP_TASK_DAY, exceptionValue(before),
+                exceptionValue(dao.exception(taskId, date)))
         }
     }
 }

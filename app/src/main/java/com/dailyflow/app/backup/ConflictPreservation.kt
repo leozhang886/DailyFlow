@@ -182,15 +182,22 @@ internal object ConflictPreservation {
                     }
                     "calendar_days" -> "calendar_datasets:${row[0]}"
                     "calendar_years" -> "year:${row[0]}:${row[1]}"
+                    "personal_day_overrides" -> "personal_day_overrides:${row[0]}:${row[1]}"
+                    "history_adjustment_events" -> "history_adjustment_events:${row[0]}"
                     "reminder_deliveries" -> "tasks:${row[0]}"
                     "reminder_alarm" -> null
                     else -> "tasks:${row[0]}"
                 }
                 fun collect(key: String) {
-                    val fields = row.filterIndexed { i, _ ->
+                    val fields = row.filterIndexed { i, value ->
                         val column = table.columns[i].name
                         !(table.name == "tasks" && column == "stateRevision" ||
-                            table.name == "calendar_years" && column in setOf("revision", "pendingSyncRevision"))
+                            table.name == "calendar_years" && column in setOf("revision", "pendingSyncRevision") ||
+                            table.name == "personal_day_overrides" && column in setOf("revision", "pendingSyncRevision", "createdAt", "updatedAt") ||
+                            table.name == "task_exceptions" && column == "occurrenceMode" && value == null ||
+                            table.name == "calendar_days" && column == "statutoryHoliday" && value == null ||
+                            table.name == "calendar_datasets" && (column == "formatVersion" && value == 1L ||
+                                column == "holidayPeriodsJson" && value == null))
                     }
                     val bytes = JSONArray(listOf(table.name, JSONArray(fields.map { it ?: JSONObject.NULL })))
                         .toString().toByteArray(Charsets.UTF_8)
@@ -241,7 +248,8 @@ internal object ConflictPreservation {
                 val right = content(item.incoming)
                 val scope = item.scope
                 val supported = listOf("tasks:", "categories:", "calendar_datasets:", "calendar_days:",
-                    "calendar_years:", "reminder_deliveries:").any { scope.startsWith(it) }
+                    "calendar_years:", "reminder_deliveries:", "personal_day_overrides:", "history_adjustment_events:")
+                    .any { scope.startsWith(it) }
                 val key = when {
                     scope.startsWith("calendar_years:") ->
                         right.datasetYears[scope.substringAfter(':')]?.let { "year:$it" }

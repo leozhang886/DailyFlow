@@ -3,6 +3,7 @@ package com.dailyflow.app.backup
 import android.content.Context
 import android.util.AtomicFile
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.dailyflow.app.data.SchemaContracts
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
@@ -59,7 +60,7 @@ internal object DatabaseFileLifecycle {
     fun healthy(context: Context, name: String, db: SupportSQLiteDatabase): Boolean = try {
         !ActiveDatabase.rescuePending(context) && ActiveDatabase.selectedName(context) == name &&
             File(db.path!!).canonicalFile == context.getDatabasePath(name).canonicalFile &&
-            db.version == 6 && !DatabaseOpenSafety.blocked(context, name) &&
+            db.version == SchemaContracts.currentVersion && !DatabaseOpenSafety.blocked(context, name) &&
             db.query("PRAGMA integrity_check").use { it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext() } &&
             db.query("PRAGMA foreign_key_check").use { !it.moveToFirst() } &&
             db.query("SELECT state FROM reminder_alarm").use { cursor ->

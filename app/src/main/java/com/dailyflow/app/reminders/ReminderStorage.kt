@@ -19,7 +19,8 @@ data class ReminderOverrideEntity(val taskId: String, val date: LocalDate, val e
 data class ReminderDeliveryEntity(val taskId: String, val date: LocalDate, val deliveredAt: Long, val status: String)
 @Entity(tableName = "reminder_alarm")
 data class ReminderAlarmEntity(@PrimaryKey val slot: Int = 0, val taskId: String, val date: LocalDate,
-    val dueAt: Long, val token: String, val state: String = "PLANNED", val detail: String = "")
+    val dueAt: Long, val token: String, val state: String = "PLANNED", val detail: String = "",
+    val decisionStamp: String? = null)
 
 @Dao
 interface ReminderDao {

@@ -37,7 +37,9 @@ object RecurrenceEngine {
         if (rule == null) return match(date == context.startDate)
         val anchor = context.ruleAnchor
         if (date < anchor || (rule.untilDate != null && date > rule.untilDate)) return OccurrenceQualification.NO_MATCH
-        val verified = calendar?.takeIf { it.date == date && it.yearConfirmed }
+        val currentDay = calendar?.takeIf { it.date == date }
+        val verified = currentDay?.takeIf { it.yearConfirmed }
+        val personal = currentDay?.personalWorkStatus
         if (rule.frequency.usesCalendar && date < today) return OccurrenceQualification.NO_MATCH
         return when (rule.frequency) {
             Frequency.DAILY -> match(ChronoUnit.DAYS.between(anchor, date) % rule.interval == 0L)
@@ -46,8 +48,8 @@ object RecurrenceEngine {
                 val queryMonday = date.toEpochDay() - (date.dayOfWeek.value - 1)
                 match((queryMonday - startMonday) / 7 % rule.interval == 0L && date.dayOfWeek in rule.weekdays)
             }
-            Frequency.WORKDAY -> match(verified?.isWorkday)
-            Frequency.REST_DAY -> match(verified?.isRestDay)
+            Frequency.WORKDAY -> match(if (personal != null) personal == com.dailyflow.app.calendar.CalendarWorkStatus.WORK else verified?.isWorkday)
+            Frequency.REST_DAY -> match(if (personal != null) personal == com.dailyflow.app.calendar.CalendarWorkStatus.REST else verified?.isRestDay)
             Frequency.HOLIDAY_PERIOD -> match(verified?.inHolidayPeriod)
         }
     }

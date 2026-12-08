@@ -7,6 +7,7 @@ import android.util.JsonToken
 import android.util.JsonWriter
 import androidx.room.withTransaction
 import com.dailyflow.app.data.DailyFlowDatabase
+import com.dailyflow.app.data.SchemaContracts
 import java.io.*
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
@@ -26,8 +27,10 @@ data class UnpackedBackup(val manifest: BackupManifest, val data: File, val arch
 
 /** Bounded UTF-8 streaming ZIP; never extracts an archive-provided path. */
 object BackupFormat {
-    const val VERSION = 2
-    const val CONFLICT_VERSION = 3
+    const val VERSION = 4
+    const val CONFLICT_VERSION = 5
+    private val formatSchemas = mapOf(1 to 5, 2 to 6, 3 to 6, VERSION to 7, CONFLICT_VERSION to 7)
+    private fun requiresConflicts(format: Int) = format == 3 || format == CONFLICT_VERSION
     const val MAX_EXTENDED_ARCHIVE = 384L * 1024 * 1024
     const val LEGACY_MAX_ARCHIVE = 32L * 1024 * 1024
     const val LEGACY_MAX_DATA = 64L * 1024 * 1024
@@ -54,6 +57,7 @@ object BackupFormat {
     }
     suspend fun snapshot(db: DailyFlowDatabase, data: File, checkCancel: () -> Unit = {}, progress: (String, Long) -> Unit = { _, _ -> }): Map<String, Long> = db.withTransaction {
         val sql = db.openHelper.writableDatabase; BackupSchema.checkDatabase(sql)
+        requireBackup(sql.version == SchemaContracts.currentVersion, "当前库版本尚未完成升级")
         val counts = linkedMapOf<String, Long>(); var total = 0L
         LimitedOutput(data.outputStream(), MAX_DATA).buffered().writer(Charsets.UTF_8).use { stream -> JsonWriter(stream).use { w ->
             w.beginObject().name("tables").beginArray()
@@ -74,7 +78,8 @@ object BackupFormat {
     fun pack(data: File, target: File, counts: Map<String, Long>, createdAt: Instant = Instant.now(), appVersion: String = BuildConfig.VERSION_NAME, versionCode: Long = BuildConfig.VERSION_CODE.toLong(), conflicts: File? = null): BackupManifest {
         requireBackup(data.length() <= MAX_DATA); requireBackup(counts.keys == BackupSchema.tables.map { it.name }.toSet())
         conflicts?.let(ConflictPreservation::validate)
-        val m = BackupManifest(appVersion, versionCode, createdAt.toString(), counts, sha(data), if(conflicts==null) VERSION else CONFLICT_VERSION, 6, conflicts?.let(::sha)); val manifest = manifestBytes(m)
+        val m = BackupManifest(appVersion, versionCode, createdAt.toString(), counts, sha(data),
+            if(conflicts==null) VERSION else CONFLICT_VERSION, SchemaContracts.currentVersion, conflicts?.let(::sha)); val manifest = manifestBytes(m)
         val manifestHash = ByteArrayInputStream(manifest).use(::digest)
         ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
             fun entry(name: String, body: (OutputStream) -> Unit) { zip.putNextEntry(ZipEntry(name).apply { time = 0 }); body(zip); zip.closeEntry() }
@@ -121,9 +126,9 @@ object BackupFormat {
         }
         requireBackup(manifest.dataSha256 == sha(data), "备份数据SHA-256校验失败")
         val conflicts=File(directory,"conflicts.zip").takeIf{it.exists()}
-        requireBackup((manifest.backupFormatVersion==CONFLICT_VERSION)==(conflicts!=null))
+        requireBackup(requiresConflicts(manifest.backupFormatVersion)==(conflicts!=null))
         if(conflicts!=null) {requireBackup(sha(conflicts)==manifest.conflictBundleSha256);ConflictPreservation.validate(conflicts)}
-        if(manifest.backupFormatVersion!=CONFLICT_VERSION) requireBackup(archive.length()<=MAX_ARCHIVE)
+        if(!requiresConflicts(manifest.backupFormatVersion)) requireBackup(archive.length()<=MAX_ARCHIVE)
         val expected = "${manifest.dataSha256}  data.json\n${sha(manifestFile)}  manifest.json\n" + (manifest.conflictBundleSha256?.let{"$it  conflicts.zip\n"} ?: "")
         requireBackup(File(directory, "checksums.sha256").readText(Charsets.UTF_8) == expected, "备份完整性校验失败")
         UnpackedBackup(manifest, data, sha(archive),conflicts)
@@ -175,8 +180,9 @@ object BackupFormat {
                 else -> throw BackupFailure("备份含未知关键字段")
             }
         }; r.endObject(); requireBackup(r.peek() == JsonToken.END_DOCUMENT)
-        requireBackup(fields == (setOf("backupFormatVersion", "databaseSchemaVersion", "appVersion", "versionCode", "createdAt", "description", "dataSha256", "recordCounts") + if(format==CONFLICT_VERSION)setOf("conflictBundleSha256") else emptySet()))
-        requireBackup(format in setOf(1,VERSION,CONFLICT_VERSION), "不支持此备份格式版本"); requireBackup((format==1 && schema==5) || (format in setOf(VERSION,CONFLICT_VERSION) && schema==6), "不支持此数据库备份版本")
+        requireBackup(fields == (setOf("backupFormatVersion", "databaseSchemaVersion", "appVersion", "versionCode", "createdAt", "description", "dataSha256", "recordCounts") + if(requiresConflicts(format))setOf("conflictBundleSha256") else emptySet()))
+        requireBackup(format in formatSchemas, "不支持此备份格式版本")
+        requireBackup(formatSchemas[format] == schema, "不支持此数据库备份版本")
         requireBackup(app.isNotBlank() && app.length <= 100 && code > 0 && hash.matches(Regex("[0-9a-f]{64}")))
         Instant.parse(created); requireBackup(counts.keys == BackupSchema.tablesFor(schema).map { it.name }.toSet() && counts.values.sum() <= MAX_ROWS)
         requireBackup(conflictHash==null || conflictHash!!.matches(Regex("[0-9a-f]{64}")))

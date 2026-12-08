@@ -8,6 +8,7 @@ import android.util.AtomicFile
 import android.util.JsonWriter
 import androidx.room.withTransaction
 import com.dailyflow.app.data.DailyFlowDatabase
+import com.dailyflow.app.data.SchemaContracts
 import com.dailyflow.app.reminders.*
 import com.dailyflow.app.widget.WidgetUpdates
 import java.io.File
@@ -68,7 +69,8 @@ object DamageRescue {
         java.nio.file.Files.move(partial.toPath(), incoming.toPath())
         requireBackup(DatabaseFileLifecycle.regular(incoming) && BackupFormat.sha(incoming) == preview.sha256,
             "已保存恢复输入校验失败")
-        val request = JSONObject().put("format", 1).put("id", id).put("archive", incoming.name).put("sha256", preview.sha256).put("sourceNames", JSONArray(names))
+        val request = JSONObject().put("format", 1).put("id", id).put("archive", incoming.name).put("sha256", preview.sha256)
+            .put("sourceNames", JSONArray(names)).put("targetSchema", SchemaContracts.currentVersion)
         if(sourceDataSha256!=null){requireBackup(sourceDataSha256.matches(Regex("[0-9a-f]{64}")) && names.size==1);request.put("mergeSourceDataSha256",sourceDataSha256)}
         ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
     }
@@ -82,6 +84,8 @@ object DamageRescue {
         val leases=mutableListOf(DatabaseFileLifecycle.acquire(context))
         try {
             val directory = root(context); val request = readRequest(context); val id = request.getString("id"); requireBackup(id.matches(Regex("[0-9a-f]{32}")))
+            requireBackup(request.optInt("targetSchema", 6) == SchemaContracts.currentVersion,
+                "旧版恢复计划需按原版本处理，原件、待发布库和恢复计划已保留")
             val archiveName = request.getString("archive"); requireBackup(archiveName == "incoming-$id.dfbackup")
             val archive = File(directory, archiveName); requireBackup(DatabaseFileLifecycle.regular(archive) && BackupFormat.sha(archive) == request.getString("sha256"), "救援备份已损坏，原库保持不变")
             val names = (0 until request.getJSONArray("sourceNames").length()).map { request.getJSONArray("sourceNames").getString(it) }; requireBackup(names.isNotEmpty() && names.all(ActiveDatabase::validName))
@@ -194,7 +198,7 @@ object DamageRescue {
                 WalEvidence.materialize(sealedMain, wal, image, freeBytes)
                 // Inspect only the independently materialized image. Never give SQLite the original SHM.
                 SQLiteDatabase.openDatabase(image.path, null, SQLiteDatabase.OPEN_READONLY, DatabaseErrorHandler {}).use { database ->
-                    requireBackup(database.version == 6, "恢复原库版本与准备阶段不一致")
+                    requireBackup(database.version == SchemaContracts.currentVersion, "恢复原库版本与准备阶段不一致")
                     database.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use {
                         requireBackup(it.moveToFirst() && it.getString(0) == com.dailyflow.app.data.SchemaContracts.currentIdentity &&
                             !it.moveToNext(), "恢复原库Room身份不匹配")
@@ -235,9 +239,10 @@ object DamageRescue {
                         BackupFormat.readRows(decoded.data, decoded.manifest) { table, row -> fault("insert:${table.name}"); if (table.name != "reminder_alarm") table.insert(restored.openHelper.writableDatabase, row)
                             else importedAlarm=ReminderAlarmEntity(taskId=row[1] as String,date=LocalDate.ofEpochDay(row[2] as Long),dueAt=row[3] as Long,token=row[4] as String,state=row[5] as String,detail=row[6] as String)
                         }
-                        val calendarRevision=restored.openHelper.readableDatabase.query("SELECT COALESCE(MAX(revision),0) FROM calendar_years").use{it.moveToFirst();it.getLong(0)}
+                        val calendarRevision=BackupSchema.calendarMaximum(restored.openHelper.readableDatabase)
                         val revision = RevisionReservations.reserve(context, java.time.Clock.systemUTC(), maxOf(RevisionReservations.maximum(restored.openHelper.readableDatabase),calendarRevision))
                         restored.openHelper.writableDatabase.execSQL("UPDATE calendar_years SET revision=?,pendingSyncRevision=?",arrayOf(revision,revision))
+                        restored.openHelper.writableDatabase.execSQL("UPDATE personal_day_overrides SET revision=?,pendingSyncRevision=?", arrayOf(revision,revision))
                         restored.openHelper.writableDatabase.execSQL("UPDATE tasks SET stateRevision=?", arrayOf(revision))
                         attempts.forEach { attempt -> attempt.guards?.let { guards ->
                             android.util.JsonReader(guards.bufferedReader(Charsets.UTF_8)).use { r -> r.beginArray(); while (r.hasNext()) { r.beginArray(); val task = r.nextString(); val date = r.nextLong(); val time = r.nextLong(); val status = r.nextString(); requireBackup(!r.hasNext()); r.endArray(); requireBackup(status in setOf("CLAIMED", "DELIVERED", "CANCELED")); restored.openHelper.writableDatabase.execSQL("INSERT OR REPLACE INTO reminder_deliveries(taskId,date,deliveredAt,status) VALUES(?,?,?,?)", arrayOf(task, date, time, status)) }; r.endArray() }
@@ -370,7 +375,7 @@ object DamageRescue {
             val salvage = File(directory, "readable-${uuid()}.json")
             salvage.outputStream().buffered().writer(Charsets.UTF_8).use { stream -> JsonWriter(stream).use { w ->
                 w.beginObject().name("partialExtractionOnly").value(true).name("tables").beginArray()
-                for (table in BackupSchema.tablesFor(if(opened.version>=6)6 else 5)) {
+                for (table in BackupSchema.tablesFor(opened.version)) {
                     w.beginObject().name("name").value(table.name).name("rows").beginArray()
                     try { opened.rawQuery(table.selectSql, null).use { c -> while (readable < BackupFormat.MAX_ROWS && c.moveToNext()) {
                         val row = table.read(c); w.beginArray(); row.forEach { value -> when (value) { null -> w.nullValue(); is Long -> w.value(value); is String -> w.value(value); else -> throw BackupFailure("副本数据类型不受支持") } }; w.endArray(); readable++
@@ -384,7 +389,16 @@ object DamageRescue {
                 try { opened.rawQuery("SELECT taskId,date,deliveredAt,status FROM reminder_deliveries WHERE status!='FAILED' ORDER BY taskId,date", null).use { c -> var n=0L;while(n++<BackupFormat.MAX_ROWS&&c.moveToNext()){val row=BackupSchema.table("reminder_deliveries").read(c);w.beginArray().value(row[0] as String).value(row[1] as Long).value(row[2] as Long).value(row[3] as String).endArray()} } } catch (_: Exception) { }
                 w.endArray()
             } }; guards = guardFile
-            try { opened.rawQuery(BackupSchema.table("reminder_alarm").selectSql, null).use { c -> if(c.moveToFirst()){val row=BackupSchema.table("reminder_alarm").read(c);alarm=ReminderAlarmEntity(taskId=row[1] as String,date=LocalDate.ofEpochDay(row[2] as Long),dueAt=row[3] as Long,token=row[4] as String,state=row[5] as String,detail=row[6] as String)} } } catch (_: Exception) { }
+            try {
+                val alarmTable = BackupSchema.tablesFor(opened.version).single { it.name == "reminder_alarm" }
+                opened.rawQuery(alarmTable.selectSql, null).use { c ->
+                    if (c.moveToFirst()) {
+                        val row = alarmTable.read(c)
+                        alarm = ReminderAlarmEntity(taskId = row[1] as String, date = LocalDate.ofEpochDay(row[2] as Long),
+                            dueAt = row[3] as Long, token = row[4] as String, state = row[5] as String, detail = row[6] as String)
+                    }
+                }
+            } catch (_: Exception) { }
             summary.put("partial", !healthy)
         } catch (_: Exception) { /* There may be no readable page. A valid external backup is still kept separate. */ }
         finally { db?.close() }

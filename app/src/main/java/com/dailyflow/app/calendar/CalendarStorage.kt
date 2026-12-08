@@ -46,9 +46,11 @@ data class CalendarClassification(
     val dataVersion: String? = null,
     val sources: List<CalendarSource> = emptyList(),
     val verification: CalendarVerification = CalendarVerification(),
+    val personalWorkStatus: CalendarWorkStatus? = null,
 ) {
     val yearConfirmed get() = type != CalendarDayType.UNKNOWN && verification.canClassify
     val workStatus get() = type.workStatus
+    val effectiveWorkStatus get() = personalWorkStatus ?: workStatus
     val isWorkday: Boolean? get() = when (workStatus) {
         CalendarWorkStatus.WORK -> true
         CalendarWorkStatus.REST -> false
@@ -61,12 +63,15 @@ data class CalendarClassification(
 
 @Entity(tableName="calendar_datasets", indices=[Index(value=["region","year","datasetId"],unique=true)])
 data class CalendarDatasetEntity(@PrimaryKey val datasetId:String, val region:String, val year:Int,
-    val dataVersion:String, val sourceRefsJson:String, val archiveSha256:String, val reviewStatus:String, val importedAt:Long)
+    val dataVersion:String, val sourceRefsJson:String, val archiveSha256:String, val reviewStatus:String, val importedAt:Long,
+    @ColumnInfo(defaultValue = "1") val formatVersion: Int = 1,
+    val holidayPeriodsJson: String? = null)
 
 @Entity(tableName="calendar_days",primaryKeys=["datasetId","date"],foreignKeys=[ForeignKey(
     entity=CalendarDatasetEntity::class,parentColumns=["datasetId"],childColumns=["datasetId"],onDelete=ForeignKey.CASCADE)],
     indices=[Index(value=["date","datasetId"])])
-data class CalendarDayEntity(val datasetId:String,val date:LocalDate,val dayType:String,val holidayName:String?,val evidenceRef:String?)
+data class CalendarDayEntity(val datasetId:String,val date:LocalDate,val dayType:String,val holidayName:String?,val evidenceRef:String?,
+    val statutoryHoliday: Boolean? = null)
 
 @Entity(tableName="calendar_years",primaryKeys=["region","year"],foreignKeys=[ForeignKey(
     entity=CalendarDatasetEntity::class,parentColumns=["region","year","datasetId"],
@@ -84,6 +89,12 @@ data class CompletedOccurrenceSnapshot(@androidx.room.ColumnInfo val taskId:Stri
 @Dao
 interface CalendarDao {
     @Query("SELECT * FROM calendar_years WHERE pendingSyncRevision IS NOT NULL ORDER BY year") suspend fun pendingYears():List<CalendarYearEntity>
+    @Query("""
+        SELECT y.* FROM calendar_years y JOIN calendar_datasets d ON y.activeDatasetId = d.datasetId
+        WHERE y.pendingSyncRevision IS NOT NULL AND d.formatVersion = 1 ORDER BY y.year
+    """
+    )
+    suspend fun pendingLegacyYears(): List<CalendarYearEntity>
     @Query("SELECT * FROM calendar_years ORDER BY year DESC") fun observeYears():Flow<List<CalendarYearEntity>>
     @Query("SELECT * FROM calendar_years WHERE region=:region AND year=:year") suspend fun year(year:Int,region:String="CN-MAINLAND"):CalendarYearEntity?
     @Query("SELECT * FROM calendar_datasets WHERE datasetId=:id") suspend fun dataset(id:String):CalendarDatasetEntity?

@@ -373,6 +373,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
                         val revision=RevisionReservations.reserve(context,clock,maxOf(RevisionReservations.maximum(target),calendarMaximum(target)),maxOf(RevisionReservations.maximum(p.stage.openHelper.readableDatabase),calendarMaximum(p.stage.openHelper.readableDatabase)))
                         fault("update:tasks");target.execSQL("UPDATE tasks SET stateRevision=?",arrayOf(revision))
                         target.execSQL("UPDATE calendar_years SET revision=?,pendingSyncRevision=?",arrayOf(revision,revision))
+                        target.execSQL("UPDATE personal_day_overrides SET revision=?,pendingSyncRevision=?", arrayOf(revision,revision))
                         CompletedHistory.requirePreserved(sql,target,check)
                         BackupSchema.checkDatabase(target);fault("before-commit");merged.copy(safetyLedgerRetained=retained)
                     }
@@ -431,9 +432,9 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         if (alarm.state !in setOf("PLANNED", "EXACT", "INEXACT", "ERROR", "NOTIFY_ERROR") || alarm.dueAt > clock.millis() || late !in 0..ReminderEngine.LATE_WINDOW) return null
         val snapshot = p.stage.reminderDao().snapshot()
         if (alarm.taskId != ReminderEngine.MAINTENANCE && snapshot.plan(com.dailyflow.app.reminders.ReminderKey(alarm.taskId, alarm.date), clock.zone)?.dueAt != alarm.dueAt) return null
-        return alarm.copy(token = UUID.randomUUID().toString(), state = "PLANNED", detail = "")
+        return alarm.copy(token = UUID.randomUUID().toString(), state = "PLANNED", detail = "", decisionStamp = null)
     }
-    private fun calendarMaximum(db:SupportSQLiteDatabase):Long=db.query("SELECT COALESCE(MAX(revision),0) FROM calendar_years").use{it.moveToFirst();it.getLong(0)}
+    private fun calendarMaximum(db: SupportSQLiteDatabase): Long = BackupSchema.calendarMaximum(db)
     private fun find(db: SupportSQLiteDatabase, table: BackupTable, row: List<Any?>): List<Any?>? {
         val where = table.keys.joinToString(" AND ") { "`$it`=?" }; val args = table.keys.map { key -> row[table.columns.indexOfFirst { it.name == key }] }.toTypedArray()
         return db.query("SELECT ${table.columnSql} FROM `${table.name}` WHERE $where", args).use { if (it.moveToFirst()) table.read(it) else null }
@@ -444,7 +445,11 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     private fun mergeRows(source: SupportSQLiteDatabase, target: SupportSQLiteDatabase, check: () -> Unit, quarantine:(String,String)->Unit): ImportResult {
         var added = 0L; var existing = 0L; var conflictRows = 0L; var skipped = 0L; var groups = 0L; val notices = mutableListOf<String>(); val badCategories = mutableSetOf<String>()
         var reserved: Long? = null
-        val categories = BackupSchema.table("categories"); val tasks = BackupSchema.table("tasks"); val children = BackupSchema.tables.filter { it.name !in setOf("categories", "tasks", "reminder_alarm", "calendar_datasets", "calendar_days", "calendar_years") }
+        val categories = BackupSchema.table("categories")
+        val tasks = BackupSchema.table("tasks")
+        val taskTableNames = setOf("recurrence_rules", "recurrence_versions", "task_day_states", "task_exceptions",
+            "reminder_rules", "reminder_overrides", "reminder_deliveries", "completed_occurrence_snapshots")
+        val children = BackupSchema.tables.filter { it.name in taskTableNames }
         val badDatasets=mutableSetOf<String>()
         val datasets=BackupSchema.table("calendar_datasets")
         source.query(datasets.selectSql).use {c->while(c.moveToNext()) {
@@ -452,7 +457,8 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
             val versionConflict=target.query("SELECT datasetId FROM calendar_datasets WHERE region=? AND year=? AND dataVersion=? AND datasetId!=?",arrayOf(row[1],row[2],row[3],id)).use{it.moveToFirst()}
             if(versionConflict) {badDatasets.add(id);quarantine("calendar_datasets:$id","同年度同版本包含不同内容");groups++;conflictRows++;skipped++}
         }}
-        for(table in BackupSchema.tables.filter{it.name.startsWith("calendar_")})source.query(table.selectSql).use{c->while(c.moveToNext()){
+        val calendarTables = listOf("calendar_datasets", "calendar_days", "calendar_years").map(BackupSchema::table)
+        for(table in calendarTables)source.query(table.selectSql).use{c->while(c.moveToNext()){
             check();val row=table.read(c)
             val datasetId=row[table.columns.indexOfFirst{it.name==if(table.name=="calendar_years")"activeDatasetId" else "datasetId"}] as String
             if(datasetId in badDatasets) {skipped++;continue}
@@ -470,6 +476,30 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
                 } else existing++
             }
         }}
+        for (table in listOf("personal_day_overrides", "history_adjustment_events").map(BackupSchema::table)) {
+            source.query(table.selectSql).use { cursor ->
+                while (cursor.moveToNext()) {
+                    check()
+                    val row = table.read(cursor)
+                    val old = find(target, table, row)
+                    val personal = table.name == "personal_day_overrides"
+                    if (old == null) {
+                        fault("insert:${table.name}")
+                        table.insert(target, row)
+                        added++
+                    } else if (if (personal) old[2] == row[2] && old[3] == row[3] else old == row) {
+                        existing++
+                    } else {
+                        val identity = if (personal) "${row[0]}:${row[1]}" else row[0] as String
+                        quarantine("${table.name}:$identity", if (personal)
+                            "同日期个人安排冲突，保留当前安排" else "同历史事件标识内容冲突，保留当前事件")
+                        conflictRows++
+                        skipped++
+                        groups++
+                    }
+                }
+            }
+        }
         source.query(categories.selectSql).use { c -> while (c.moveToNext()) { check(); val row = categories.read(c); val old = find(target, categories, row)
             when { old == null -> { fault("insert:categories"); categories.insert(target, row); added++ }; old == row -> existing++; else -> { conflictRows++; skipped++; groups++; badCategories.add(row[0] as String); quarantine("categories:${row[0]}","同分类标识内容不同"); if (notices.size < 100) notices.add("分类标识冲突，相关任务不会覆盖当前分类") } }
         } }

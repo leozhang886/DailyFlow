@@ -83,7 +83,7 @@ internal class RestorePublication private constructor(
         }
 
         private fun checkDatabase(db: SQLiteDatabase, expectedTasks: Long) {
-            requireBackup(db.version == 6, "新活动数据库版本不匹配")
+            requireBackup(db.version == SchemaContracts.currentVersion, "新活动数据库版本不匹配")
             db.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use {
                 requireBackup(it.moveToFirst() && it.getString(0) == SchemaContracts.currentIdentity && !it.moveToNext(),
                     "新活动数据库 Room 身份不匹配")
@@ -95,6 +95,7 @@ internal class RestorePublication private constructor(
             db.rawQuery("PRAGMA foreign_key_check", null).use {
                 requireBackup(!it.moveToFirst(), "新活动数据库关联检查失败")
             }
+            BackupSchema.checkColumns(db.version) { db.rawQuery(it, null) }
             db.rawQuery("SELECT count(*) FROM tasks", null).use {
                 requireBackup(it.moveToFirst() && it.getLong(0) == expectedTasks, "新活动数据库任务数量不一致")
             }

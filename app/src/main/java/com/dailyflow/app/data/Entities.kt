@@ -69,6 +69,7 @@ data class TaskExceptionEntity(
     val scheduledMinuteOverride: Int? = null,
     @ColumnInfo(defaultValue = "0") val timeOverridden: Boolean = false,
     val priorityOverride: Priority? = null,
+    val occurrenceMode: String? = null,
 )
 
 class RoomConverters {
@@ -98,6 +99,7 @@ data class DailyTaskRow(
     val completedTitle: String? = null, val completedNote: String? = null, val completedMinute: Int? = null,
     val completedPriority: Int? = null, val completedAt: Long? = null, val historyContentOrigin: String? = null,
     val exceptionDeleted: Boolean? = null,
+    val exceptionOccurrenceMode: String? = null,
 )
 
 @Entity(tableName = "recurrence_versions", primaryKeys = ["taskId", "effectiveFrom"], foreignKeys = [ForeignKey(
