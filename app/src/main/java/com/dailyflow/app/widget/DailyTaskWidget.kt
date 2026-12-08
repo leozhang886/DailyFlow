@@ -106,7 +106,7 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
     } else {
         normalSummary
     }
-    // A wrapped count can use the header's space at the smallest pressure sizes.
+    // When the header does not fit, move the date beside the open action.
     val showHeader = headerHeight + summary.heightPx <= baseSpace
     val afterSummary = baseSpace - summary.heightPx - if (showHeader) headerHeight else 0
     val showProgress = healthy && progressHeight <= afterSummary
@@ -125,11 +125,29 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             footer(label).takeIf(::fitsFooter) ?: footer("打开全部").takeIf(::fitsFooter) ?: safeFooter
         }
     }
-    Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface).padding(12.dp)) {
+    val compactFooterPadding = 4.dp
+    val compactFooterGap = 2.dp
+    val compactFooter = if (showHeader) null else {
+        val availableWidth = measure.px(size.width.value) - 2 * measure.px(compactFooterPadding.value)
+        val compactDate = measure.measure("${state.date.monthValue}/${state.date.dayOfMonth}", 12f, availableWidth, 1)
+        val actionWidth = availableWidth - compactDate.textWidthPx - measure.px(compactFooterGap.value)
+        val openLabel = listOf(footerLabel.text, "打开 App", "打开").asSequence()
+            .map { measure.measure(it, 12f, actionWidth, 1) }
+            .firstOrNull { it.complete && it.heightPx <= measure.px(reservedFooter) }
+            ?: footer("打开")
+        compactDate to openLabel
+    }
+    val dateSemantics = GlanceModifier.semantics { contentDescription = state.date.toString() }
+    val openAction = GlanceModifier.clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))
+        .semantics { contentDescription = if (attention) "打开 App 处理" else footerLabel.text }
+    val horizontalPadding = if (compactFooter == null) 12.dp else compactFooterPadding
+    Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface)
+        .padding(horizontal = horizontalPadding, vertical = 12.dp)) {
         if (showHeader) Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(GlanceModifier.defaultWeight().clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))) {
                 if(layout.showBrand)Text("DailyFlow", style = TextStyle(color = accent, fontSize = 12.sp))
-                Text(date, maxLines = dateLines, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
+                Text(date, modifier = dateSemantics, maxLines = dateLines,
+                    style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
             }
             Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()), contentAlignment = Alignment.Center) {
                 Image(provider=ImageProvider(R.drawable.ic_widget_refresh),contentDescription="刷新今日任务",modifier=GlanceModifier.size(24.dp),colorFilter=ColorFilter.tint(accent))
@@ -164,14 +182,23 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             } }
             }
         }
-        Text(
-            footerLabel.text,
-            modifier = GlanceModifier.fillMaxWidth().height(reservedFooter.dp)
-                .clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))
-                .semantics { contentDescription = if (attention) "打开 App 处理" else footerLabel.text },
-            style = TextStyle(color = accent, fontSize = 12.sp),
-            maxLines = footerLabel.lines,
-        )
+        if (compactFooter == null) {
+            Text(
+                footerLabel.text,
+                modifier = GlanceModifier.fillMaxWidth().height(reservedFooter.dp).then(openAction),
+                style = TextStyle(color = accent, fontSize = 12.sp),
+                maxLines = footerLabel.lines,
+            )
+        } else {
+            val (dateLabel, openLabel) = compactFooter
+            Row(GlanceModifier.fillMaxWidth().height(reservedFooter.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(dateLabel.text, modifier = GlanceModifier.defaultWeight().then(dateSemantics),
+                    style = TextStyle(color = ink, fontSize = 12.sp), maxLines = 1)
+                Spacer(GlanceModifier.width(compactFooterGap))
+                Text(openLabel.text, modifier = GlanceModifier.fillMaxHeight().then(openAction),
+                    style = TextStyle(color = accent, fontSize = 12.sp), maxLines = openLabel.lines)
+            }
+        }
     }
 }
 

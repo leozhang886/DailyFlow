@@ -17,6 +17,7 @@ internal data class WidgetMeasuredText(
     val lines: Int,
     val heightPx: Int,
     val complete: Boolean,
+    val textWidthPx: Int,
 )
 
 /** Use Android's sp conversion and line metrics, including fallback glyphs in task titles. */
@@ -44,6 +45,7 @@ internal class WidgetTextLayout(context: Context) {
             .build()
         val complete = layout.getLineEnd(layout.lineCount - 1) == text.length &&
             (0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 && layout.getLineMax(it) <= widthPx }
-        return WidgetMeasuredText(text, layout.lineCount, layout.height, complete)
+        val textWidth = ceil((0 until layout.lineCount).maxOf { layout.getLineMax(it) }).toInt()
+        return WidgetMeasuredText(text, layout.lineCount, layout.height, complete, textWidth)
     }
 }
