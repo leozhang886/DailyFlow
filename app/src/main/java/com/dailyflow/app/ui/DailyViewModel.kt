@@ -18,12 +18,14 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
 data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null,
-    val loading: Boolean = false, val readFailed: Boolean = false, val options: TaskListOptions = TaskListOptions(), val ordering: Boolean = false) {
+    val loading: Boolean = false, val readFailed: Boolean = false, val options: TaskListOptions = TaskListOptions(), val ordering: Boolean = false,
+    val calendarPending: List<TaskOccurrence> = emptyList()) {
     val visibleTasks: List<TaskOccurrence> get() = organizeTasks(tasks, options)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle()) : ViewModel() {
+    val calendarRuleEditingEnabled get() = repository.calendarRuleEditingEnabled
     private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
     private val actionError = MutableStateFlow<String?>(null)
     private val refresh = MutableStateFlow(0)
@@ -39,7 +41,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     private val pending = MutableStateFlow<Set<String>>(emptySet())
     val completionPending: StateFlow<Set<String>> = pending.asStateFlow()
     private val dayData = combine(selected, refresh) { date, _ -> date }.flatMapLatest { date ->
-        repository.observeDay(date).map { DayUiState(date, it) }
+        repository.observePlannedDay(date).map { rows ->
+            DayUiState(date, rows.filter { it.qualification == OccurrenceQualification.MATCH },
+                calendarPending = rows.filter { it.qualification == OccurrenceQualification.PENDING })
+        }
             .onStart { emit(DayUiState(date, loading = true)) }
             .catch { emit(DayUiState(date, error = "无法读取本地任务", readFailed = true)) }
     }
@@ -151,6 +156,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     }
     fun setNewRepeat(frequency: Frequency?) {
         if (interaction.value.editor?.taskId != null) return
+        if (frequency?.usesCalendar == true && !calendarRuleEditingEnabled) return
         changeDraft { draft -> draft.copy(rule = frequency?.let {
             RecurrenceRule(it, weekdays = if (it == Frequency.WEEKLY) setOf(draft.date.dayOfWeek) else emptySet())
         }, reminder = draft.reminder?.let { if (frequency != null) it.copy(offsetDays=0) else it }) }

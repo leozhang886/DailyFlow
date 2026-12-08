@@ -23,7 +23,44 @@ fun ruleLabel(rule: RecurrenceRule?): String = when (rule?.frequency) {
     null -> "不重复"
     Frequency.DAILY -> if(rule.interval == 1) "每天" else "每 "+rule.interval+" 天"
     Frequency.WEEKLY -> (if(rule.interval == 1) "每周" else "每 "+rule.interval+" 周") + " · " + rule.weekdays.sortedBy { it.value }.joinToString("、") { weekdayLabel(it) }
+    Frequency.WORKDAY -> "工作日"
+    Frequency.REST_DAY -> "休息日"
+    Frequency.HOLIDAY_PERIOD -> "节假日假期"
 } + (rule?.untilDate?.let { " · 至 "+it } ?: "")
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RepeatFrequencyPicker(
+    selected: Frequency?,
+    includeSingle: Boolean,
+    calendarEnabled: Boolean,
+    enabled: Boolean,
+    select: (Frequency?) -> Unit,
+) {
+    val choices = if (includeSingle) listOf(null) + Frequency.entries else Frequency.entries
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        choices.forEach { frequency ->
+            val label = when (frequency) {
+                null -> "不重复"
+                Frequency.DAILY -> "每天"
+                Frequency.WEEKLY -> "每周"
+                Frequency.WORKDAY -> "工作日"
+                Frequency.REST_DAY -> "休息日"
+                Frequency.HOLIDAY_PERIOD -> "节假日假期"
+            }
+            FilterChip(selected = selected == frequency, onClick = { select(frequency) },
+                enabled = enabled && (frequency?.usesCalendar != true || calendarEnabled), label = { Text(label) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("repeat_" + (frequency?.name ?: "SINGLE")))
+        }
+    }
+    val explanation = if (!calendarEnabled) "日历重复规则将在数据保护升级后开放保存。" else when (selected) {
+        Frequency.WORKDAY -> "按年度日历执行，包含周末补班。"
+        Frequency.REST_DAY -> "双休日及官方安排的其他休息日执行。"
+        Frequency.HOLIDAY_PERIOD -> "按官方连续假期执行，包含区间内的双休日。"
+        else -> null
+    }
+    explanation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+}
 
 
 fun selectableCalendarDate(date:LocalDate,minDate:LocalDate?,maxDate:LocalDate?)=date.year in 1..9999&&(minDate==null||date>=minDate)&&(maxDate==null||date<=maxDate)

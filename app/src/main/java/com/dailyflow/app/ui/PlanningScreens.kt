@@ -29,7 +29,16 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
     var effectivePicker by rememberSaveable{mutableStateOf(false)};var untilPicker by rememberSaveable{mutableStateOf(false)};var historyPicker by rememberSaveable{mutableStateOf(false)}
     val managerScroll=rememberLazyListState();val historyScroll=rememberLazyListState();val exceptionScroll=rememberLazyListState()
     val ruleScroll=rememberScrollState();val intervalFocus=remember{FocusRequester()};val intervalBring=remember{BringIntoViewRequester()}
-    LaunchedEffect(state.error){if(state.error!=null&&state.page==PlanningPage.RULE){val n=state.form?.settings?.intervalText?.toIntOrNull();if(n==null||n !in 1..365){intervalFocus.requestFocus();intervalBring.bringIntoView()}else ruleScroll.scrollTo(0)}}
+    LaunchedEffect(state.error) {
+        val settings = state.form?.settings
+        if (state.error != null && state.page == PlanningPage.RULE && settings != null) {
+            val interval = settings.intervalText.toIntOrNull()
+            if (!settings.frequency.usesCalendar && (interval == null || interval !in 1..365)) {
+                intervalFocus.requestFocus()
+                intervalBring.bringIntoView()
+            } else ruleScroll.scrollTo(0)
+        }
+    }
     BackHandler{planner.back()}
     Scaffold(modifier=Modifier.fillMaxSize().imePadding(),containerColor=MaterialTheme.colorScheme.background,
         topBar={TopAppBar(title={Text(when(state.page){PlanningPage.RULE->"编辑重复规则";PlanningPage.EXCEPTIONS->"单日例外";PlanningPage.HISTORY->"历史记录";else->"重复管理"},style=MaterialTheme.typography.titleLarge)},
@@ -71,8 +80,11 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                         SectionTitle("从哪天开始")
                         OutlinedButton(onClick={effectivePicker=true},enabled=!state.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("effectiveDate")){Icon(FlowIcons.Calendar,null);Spacer(Modifier.width(8.dp));Text("从 "+settings.effectiveFrom+" 起生效")}
                         SectionTitle("重复频率")
-                        FlowRow(horizontalArrangement=Arrangement.spacedBy(10.dp)){Frequency.entries.forEach{f->FilterChip(selected=settings.frequency==f,onClick={planner.frequency(f)},enabled=!state.busy,label={Text(if(f==Frequency.DAILY)"每天" else "每周")},modifier=Modifier.heightIn(min=48.dp))}}
-                        OutlinedTextField(value=settings.intervalText,onValueChange=planner::interval,label={Text(if(settings.frequency==Frequency.DAILY)"间隔天数（1—365）" else "间隔周数（1—365）")},singleLine=true,enabled=!state.busy,
+                        RepeatFrequencyPicker(settings.frequency, includeSingle = false,
+                            calendarEnabled = planner.calendarRuleEditingEnabled, enabled = !state.busy) {
+                            if (it != null) planner.frequency(it)
+                        }
+                        if (!settings.frequency.usesCalendar) OutlinedTextField(value=settings.intervalText,onValueChange=planner::interval,label={Text(if(settings.frequency==Frequency.DAILY)"间隔天数（1—365）" else "间隔周数（1—365）")},singleLine=true,enabled=!state.busy,
                             keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),modifier=Modifier.fillMaxWidth().focusRequester(intervalFocus).bringIntoViewRequester(intervalBring).testTag("ruleInterval"),
                             supportingText={Text("例如 2 表示每隔 "+if(settings.frequency==Frequency.DAILY)"2 天" else "2 周")})
                         if(settings.frequency==Frequency.WEEKLY){SectionTitle("选择周几","至少选择一天")
@@ -81,7 +93,7 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                         SectionTitle("何时结束","不设置时会持续重复")
                         OutlinedButton(onClick={untilPicker=true},enabled=!state.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("ruleUntil")){Text("结束日期："+(settings.untilDate?.toString()?:"不设结束"))}
                         if(settings.untilDate!=null)TextButton(onClick={planner.until(null)},enabled=!state.busy,modifier=Modifier.heightIn(min=48.dp)){Text("清除结束日期")}
-                        Text("新的间隔以生效日所在日/周为起点，保存前会再次确认。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!settings.frequency.usesCalendar) Text("新的间隔以生效日所在日/周为起点，保存前会再次确认。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 PlanningPage.EXCEPTIONS->{val exceptions by planner.exceptions.collectAsStateWithLifecycle()

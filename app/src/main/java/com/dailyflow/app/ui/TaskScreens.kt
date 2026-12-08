@@ -102,6 +102,7 @@ internal fun ActionDock(primary:String,primaryTag:String,enabled:Boolean,onPrima
 @Composable
 private fun DayList(day:DayUiState,pending:Set<String>,model:DailyViewModel,calendar:()->Unit){
     val visible=day.visibleTasks
+    val waitingForCalendar = organizeTasks(day.calendarPending, day.options)
     val unfinished=visible.filterNot{it.completed};val completed=visible.filter{it.completed}
     var reordering by rememberSaveable { mutableStateOf(false) }
     val canReorder=reordering&&day.options.sort==TaskSort.MANUAL&&!day.options.hasCriteria
@@ -127,17 +128,32 @@ private fun DayList(day:DayUiState,pending:Set<String>,model:DailyViewModel,cale
         day.error?.let{error->item("error"){NoticeCard(error,error=true,action={
             if(day.readFailed)TextButton(onClick=model::retryDay){Text("重试加载")}else TextButton(onClick=model::dismissActionError){Text("关闭提示")}
         })}}
+        if (!day.loading && !day.readFailed && waitingForCalendar.isNotEmpty()) {
+            item("calendarPendingHeader") {
+                Box(Modifier.testTag("calendarPendingHeader")) {
+                    SectionTitle("待确认 · " + waitingForCalendar.size, "年度日历确认后会自动判断是否执行。")
+                }
+            }
+            items(waitingForCalendar, key = { "calendarPending:" + it.taskId + ":" + it.date }) { task ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(task.title, style = MaterialTheme.typography.titleMedium)
+                        Text(ruleLabel(task.recurrence), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
         when{
             day.loading->item("loading"){Column(Modifier.padding(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){LinearProgressIndicator(Modifier.fillMaxWidth());Text("正在读取任务…",color=MaterialTheme.colorScheme.onSurfaceVariant)}}
             day.readFailed->item("failed"){Text("暂时无法加载任务，请重试加载。",Modifier.padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
-            visible.isEmpty()&&day.options.hasCriteria->item("noMatches"){
+            visible.isEmpty()&&waitingForCalendar.isEmpty()&&day.options.hasCriteria->item("noMatches"){
                 Column(Modifier.fillMaxWidth().padding(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                     Text("没有匹配的任务",style=MaterialTheme.typography.titleMedium)
                     Text("只搜索当前日期的可见任务；可更换日期或清除条件。",color=MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedButton(onClick=model::clearListCriteria,modifier=Modifier.heightIn(min=48.dp).testTag("clearListCriteria")){Text("清除搜索和筛选")}
                 }
             }
-            day.tasks.isEmpty()->item("empty"){
+            day.tasks.isEmpty()->if (day.calendarPending.isEmpty()) item("empty"){
                 Column(Modifier.fillMaxWidth().padding(vertical=32.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                     Icon(FlowIcons.Calendar,null,Modifier.size(44.dp),tint=MaterialTheme.colorScheme.primary)
                     Text("这一天暂无任务",style=MaterialTheme.typography.titleMedium)
@@ -236,8 +252,8 @@ private fun TaskEditor(editor:EditorState,ui:TaskInteractionState,model:DailyVie
         FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){selectablePriorities.forEach{p->FilterChip(selected=draft.priority.organizedPriority()==p,onClick={model.setPriority(p)},enabled=!ui.busy,label={Text(priorityLabel(p))},modifier=Modifier.heightIn(min=48.dp).testTag("priority_"+p.name))}}
         SectionTitle("重复安排")
         if(editor.taskId==null){
-            FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf(null,Frequency.DAILY,Frequency.WEEKLY).forEach{mode->FilterChip(selected=draft.rule?.frequency==mode,onClick={model.setNewRepeat(mode)},enabled=!ui.busy,
-                label={Text(when(mode){null->"不重复";Frequency.DAILY->"每天";Frequency.WEEKLY->"每周"})},modifier=Modifier.heightIn(min=48.dp))}}
+            RepeatFrequencyPicker(draft.rule?.frequency, includeSingle = true,
+                calendarEnabled = model.calendarRuleEditingEnabled, enabled = !ui.busy, select = model::setNewRepeat)
             if(draft.rule?.frequency==Frequency.WEEKLY)FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
                 DayOfWeek.entries.forEach{d->FilterChip(selected=d in draft.rule.weekdays,onClick={model.toggleWeekday(d)},enabled=!ui.busy,label={Text(weekdayLabel(d))},modifier=Modifier.heightIn(min=48.dp))}
             }

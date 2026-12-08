@@ -7,11 +7,13 @@ import kotlinx.coroutines.flow.Flow
 const val DAILY_QUERY = """
 SELECT t.*, COALESCE(v.taskId,r.taskId) AS rule_taskId, COALESCE(v.frequency,r.frequency) AS rule_frequency,
        COALESCE(v.interval,r.interval) AS rule_interval, COALESCE(v.weekdayMask,r.weekdayMask) AS rule_weekdayMask,
-       COALESCE(v.monthDay,r.monthDay) AS rule_monthDay, COALESCE(v.monthOfYear,r.monthOfYear) AS rule_monthOfYear,
-       COALESCE(v.missingDayPolicy,r.missingDayPolicy) AS rule_missingDayPolicy, COALESCE(v.calendarRegion,r.calendarRegion) AS rule_calendarRegion,
+       CASE WHEN v.taskId IS NULL THEN r.monthDay ELSE v.monthDay END AS rule_monthDay,
+       CASE WHEN v.taskId IS NULL THEN r.monthOfYear ELSE v.monthOfYear END AS rule_monthOfYear,
+       COALESCE(v.missingDayPolicy,r.missingDayPolicy) AS rule_missingDayPolicy,
+       CASE WHEN v.taskId IS NULL THEN r.calendarRegion ELSE v.calendarRegion END AS rule_calendarRegion,
        CASE WHEN v.taskId IS NULL THEN r.untilDate ELSE v.untilDate END AS rule_untilDate,
        COALESCE(v.effectiveFrom,t.startDate) AS ruleAnchor, s.completed AS dayCompleted,
-       e.taskId AS exceptionId, e.titleOverride, e.noteOverride,
+       e.taskId AS exceptionId, e.deleted AS exceptionDeleted, e.titleOverride, e.noteOverride,
        e.scheduledMinuteOverride, e.timeOverridden, e.priorityOverride,
        COALESCE(ro.enabled,rr.enabled) AS reminderEnabled, COALESCE(ro.minute,rr.minute) AS reminderMinute,
        COALESCE(ro.offsetDays,rr.offsetDays) AS reminderOffset, rd.status AS reminderDeliveryStatus,
@@ -27,7 +29,6 @@ LEFT JOIN reminder_overrides ro ON ro.taskId=t.id AND ro.date=:date
 LEFT JOIN reminder_deliveries rd ON rd.taskId=t.id AND rd.date=:date
 WHERE t.startDate<=:date AND (t.startDate=:date OR r.taskId IS NOT NULL OR s.taskId IS NOT NULL OR e.taskId IS NOT NULL)
   AND (t.stoppedFrom IS NULL OR :date<t.stoppedFrom OR s.completed=1)
-  AND COALESCE(e.deleted,0)=0
 ORDER BY t.sortOrder,t.createdAt,t.id
 """
 
@@ -47,6 +48,8 @@ interface TaskDao {
     @Query("DELETE FROM task_exceptions WHERE taskId=:id AND date=:date") suspend fun deleteException(id: String,date: LocalDate)
     @Query(DAILY_QUERY) fun observeDayCandidates(date: LocalDate): Flow<List<DailyTaskRow>>
     @Query(DAILY_QUERY) suspend fun getDayCandidates(date: LocalDate): List<DailyTaskRow>
+    @Query("SELECT (SELECT COUNT(*) FROM calendar_years)+(SELECT COUNT(*) FROM calendar_datasets)+(SELECT COUNT(*) FROM calendar_days)")
+    fun observeCalendarSignal(): Flow<Int>
     @Query("SELECT * FROM tasks WHERE id = :id") suspend fun task(id: String): TaskEntity?
     @Query("SELECT * FROM recurrence_rules WHERE taskId = :id") suspend fun rule(id: String): RecurrenceRuleEntity?
     @Query("SELECT * FROM task_exceptions WHERE taskId = :id AND date = :date") suspend fun exception(id: String, date: LocalDate): TaskExceptionEntity?

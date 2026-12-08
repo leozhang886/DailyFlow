@@ -1,22 +1,60 @@
 package com.dailyflow.app.domain
 
-import java.time.DayOfWeek
+import com.dailyflow.app.calendar.CalendarClassification
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
-import java.time.temporal.TemporalAdjusters
+
+enum class OccurrenceQualification { MATCH, NO_MATCH, PENDING }
+enum class OccurrenceOverride { FOLLOW_RULE, FORCE, SKIP }
+
+data class OccurrenceContext(
+    val startDate: LocalDate,
+    val ruleAnchor: LocalDate = startDate,
+    val stoppedFrom: LocalDate? = null,
+    val override: OccurrenceOverride = OccurrenceOverride.FOLLOW_RULE,
+    val completed: Boolean = false,
+)
 
 object RecurrenceEngine {
-    fun occursOn(startDate: LocalDate, rule: RecurrenceRule?, date: LocalDate): Boolean {
-        if (date < startDate) return false
-        if (rule == null) return date == startDate
-        if (rule.untilDate != null && date > rule.untilDate) return false
-        return when (rule.frequency) {
-            Frequency.DAILY -> ChronoUnit.DAYS.between(startDate, date) % rule.interval == 0L
-            Frequency.WEEKLY -> {
-                val startWeek = startDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                val queryWeek = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                ChronoUnit.WEEKS.between(startWeek, queryWeek) % rule.interval == 0L && date.dayOfWeek in rule.weekdays
-            }
+    fun occursOn(startDate: LocalDate, rule: RecurrenceRule?, date: LocalDate): Boolean =
+        qualification(OccurrenceContext(startDate), rule, date, date) == OccurrenceQualification.MATCH
+
+    fun qualification(
+        context: OccurrenceContext,
+        rule: RecurrenceRule?,
+        date: LocalDate,
+        today: LocalDate,
+        calendar: CalendarClassification? = null,
+    ): OccurrenceQualification {
+        if (date < context.startDate) return OccurrenceQualification.NO_MATCH
+        if (context.completed) return OccurrenceQualification.MATCH
+        if (context.stoppedFrom != null && date >= context.stoppedFrom) return OccurrenceQualification.NO_MATCH
+        when (context.override) {
+            OccurrenceOverride.FORCE -> return OccurrenceQualification.MATCH
+            OccurrenceOverride.SKIP -> return OccurrenceQualification.NO_MATCH
+            OccurrenceOverride.FOLLOW_RULE -> Unit
         }
+        if (rule == null) return match(date == context.startDate)
+        val anchor = context.ruleAnchor
+        if (date < anchor || (rule.untilDate != null && date > rule.untilDate)) return OccurrenceQualification.NO_MATCH
+        val verified = calendar?.takeIf { it.date == date && it.yearConfirmed }
+        if (rule.frequency.usesCalendar && date < today) return OccurrenceQualification.NO_MATCH
+        return when (rule.frequency) {
+            Frequency.DAILY -> match(ChronoUnit.DAYS.between(anchor, date) % rule.interval == 0L)
+            Frequency.WEEKLY -> {
+                val startMonday = anchor.toEpochDay() - (anchor.dayOfWeek.value - 1)
+                val queryMonday = date.toEpochDay() - (date.dayOfWeek.value - 1)
+                match((queryMonday - startMonday) / 7 % rule.interval == 0L && date.dayOfWeek in rule.weekdays)
+            }
+            Frequency.WORKDAY -> match(verified?.isWorkday)
+            Frequency.REST_DAY -> match(verified?.isRestDay)
+            Frequency.HOLIDAY_PERIOD -> match(verified?.inHolidayPeriod)
+        }
+    }
+
+    private fun match(qualified: Boolean?): OccurrenceQualification = when (qualified) {
+        true -> OccurrenceQualification.MATCH
+        false -> OccurrenceQualification.NO_MATCH
+        null -> OccurrenceQualification.PENDING
     }
 }

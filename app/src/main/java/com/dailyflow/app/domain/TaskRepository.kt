@@ -13,7 +13,9 @@ interface TaskRepository {
     suspend fun changeRecurrence(taskId: String, effectiveFrom: LocalDate, rule: RecurrenceRule, expectedRevision: Long,
         today: () -> LocalDate = { LocalDate.now() }): Unit = throw UnsupportedOperationException()
     suspend fun recoverException(taskId: String, date: LocalDate, restoreDeleted: Boolean): Unit = throw UnsupportedOperationException()
+    val calendarRuleEditingEnabled: Boolean get() = false
     fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>>
+    fun observePlannedDay(date: LocalDate): Flow<List<TaskOccurrence>> = observeDay(date)
     suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule? = null): String
     suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope)
     suspend fun delete(taskId: String, date: LocalDate, scope: EditScope)
