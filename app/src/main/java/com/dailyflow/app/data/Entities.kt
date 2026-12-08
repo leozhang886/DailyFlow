@@ -24,6 +24,7 @@ data class TaskEntity(
     val updatedAt: Long,
     val scheduledMinute: Int? = null,
     @ColumnInfo(defaultValue = "0") val priority: Priority = Priority.NORMAL,
+    @ColumnInfo(defaultValue = "0") val stateRevision: Long = 0,
 )
 
 @Entity(tableName = "recurrence_rules", foreignKeys = [ForeignKey(

@@ -41,6 +41,28 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         if (interaction.value.busy) return
         mutableInteraction.value = TaskInteractionState(page = TaskPage.DETAILS, detail = task)
     }
+    fun openWidgetHome() {
+        if (interaction.value.busy || interaction.value.editor?.dirty == true) {
+            mutableInteraction.value = interaction.value.copy(error = "请先保存或取消当前编辑，再打开今日清单")
+            return
+        }
+        mutableInteraction.value = TaskInteractionState(); today()
+    }
+    fun openWidgetTask(taskId: String, date: LocalDate) {
+        if (interaction.value.busy || interaction.value.editor?.dirty == true) {
+            mutableInteraction.value = interaction.value.copy(error = "请先保存或取消当前编辑，再打开桌面任务")
+            return
+        }
+        selectDate(date)
+        viewModelScope.launch {
+            try {
+                val task = repository.observeDay(date).first().firstOrNull { it.taskId == taskId }
+                mutableInteraction.value = if (task != null) TaskInteractionState(page = TaskPage.DETAILS, detail = task)
+                    else TaskInteractionState(message = "该任务已删除或移动")
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { mutableInteraction.value = TaskInteractionState(error = "无法打开任务，请重试") }
+        }
+    }
     fun newTask() {
         if (interaction.value.busy) return
         mutableInteraction.value = TaskInteractionState(page = TaskPage.EDITOR, editor = EditorState(TaskDraft(date = selected.value)))

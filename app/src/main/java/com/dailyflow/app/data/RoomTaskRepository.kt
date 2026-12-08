@@ -17,7 +17,7 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
             .map { row -> TaskOccurrence(row.task.id, date, row.titleOverride ?: row.task.title,
                 row.noteOverride ?: row.task.note, row.dayCompleted ?: false, row.rule != null, row.exceptionId != null,
                 if (row.timeOverridden == true) row.scheduledMinuteOverride else row.task.scheduledMinute,
-                row.priorityOverride ?: row.task.priority, row.rule?.toDomain()) } }
+                row.priorityOverride ?: row.task.priority, row.rule?.toDomain(), row.task.stateRevision) } }
         .distinctUntilChanged()
 
     override suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule?): String =
@@ -76,8 +76,30 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
 
     override suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean) = database.withTransaction {
         requireOccurrence(taskId, date)
+        writeCompletion(taskId, date, completed)
+    }
+
+    override suspend fun completeFromSnapshot(taskId: String, date: LocalDate, expectedCompleted: Boolean,
+        expectedRevision: Long, target: Boolean, today: () -> LocalDate): CompletionResult = database.withTransaction {
+        if (date != today()) return@withTransaction CompletionResult.EXPIRED
+        val task = dao.task(taskId) ?: return@withTransaction CompletionResult.MISSING
+        if (!RecurrenceEngine.occursOn(task.startDate, dao.rule(taskId)?.toDomain(), date) ||
+            dao.exception(taskId, date)?.deleted == true) return@withTransaction CompletionResult.MISSING
+        val actual = dao.dayState(taskId, date)?.completed ?: false
+        if (task.stateRevision != expectedRevision || actual != expectedCompleted || target == expectedCompleted)
+            return@withTransaction CompletionResult.STALE
+        writeCompletion(taskId, date, target)
+        CompletionResult.APPLIED
+    }
+
+    private suspend fun writeCompletion(taskId: String, date: LocalDate, completed: Boolean) {
+        val actual = dao.dayState(taskId, date)?.completed ?: false
+        if (actual == completed) return
+        val task = requireNotNull(dao.task(taskId))
+        check(task.stateRevision < Long.MAX_VALUE) { "State revision exhausted" }
         if (completed) dao.saveDayState(TaskDayStateEntity(taskId, date, true, clock.millis()))
         else dao.deleteDayState(taskId, date)
+        dao.updateTask(task.copy(stateRevision = task.stateRevision + 1))
     }
 
     override suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope) = database.withTransaction {

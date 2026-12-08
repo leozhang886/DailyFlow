@@ -21,3 +21,26 @@
 - ADR-014：非重复任务可修改日期，移动其原有完成状态；重复任务在 2C 锁定发生日期和既有规则，规则重排与历史保留策略留到 2D。新建支持基础每日/每周选择，不含间隔/截止日的完整编辑器。
 - ADR-015：表单保存在 ViewModel，重新组合和同一 Activity 的配置重建使用同一状态；取消有脏数据时先确认。提交中禁用重复提交；失败保留输入并允许重试。未保存草稿的进程死亡恢复尚未实现。
 - ADR-016：日历以 UTC 零点毫秒与 LocalDate 互转，避免正负时区导致跨日。表单操作、范围确认和数据库联动尽量在 Windows 主机 Compose/Robolectric 上验证，明确区别于模拟器与物理设备。
+
+
+## ADR-017：桌面与应用共用完成状态（2C-W）
+
+使用 Jetpack Glance 1.1.1 + WorkManager 2.9.1 复用固定 Kotlin/Compose 工具链。完成状态唯一来源仍为 Room task_day_states，不使用 Glance DataStore 另存完成状态。Glance 只维护系统展示会话。完整可执行回调为 CompleteWidgetAction，调用与 App 相同的 Repository。
+
+## ADR-018：显式目标与数据库快照校验
+
+小组件按钮携带 taskId、具体日期、画面完成值、目标值和 stateRevision。Room 同一事务内再次核对当天、任务有效性、完成值与修订号，再执行明确目标值写入。禁止“读取后取反”。task.stateRevision 每次真正的完成/撤销递增，即使撤销删除了日状态记录仍保留；可防止完成→撤销后旧按钮再次误写。修订号为任务级元数据，不是第二份完成状态；改变其他日期可能让旧按钮保守失效，刷新后再操作即可。
+
+schema 2→3 仅 ALTER TABLE tasks ADD COLUMN stateRevision INTEGER NOT NULL DEFAULT 0。保留 v1/v2 与迁移链；不清库。Long 达上限时拒绝写入，避免回绕。
+
+## ADR-019：刷新与跨天
+
+App 写库成功后通过 UpdatingTaskRepository 请求持久后台刷新，所有放置实例均按同一数据库重读。小组件点击后显式刷新所有实例；仍存活的 Glance 会话使用 Room Flow 观察。后台使用 WorkManager 每 15 分钟、系统 widget 每 30 分钟、日期/时间/时区/启动/升级广播和午夜非精确闹钟兜底，不申请精确闹钟权限。
+
+Doze、强制停止和 OEM 限制可能延迟画面变化，不保证午夜整点刷新；旧日期按钮在服务层和事务内均校验，延迟画面不应导致改错日期。取消/删除最后一个实例时取消周期工作与闹钟。多个实例刷新逐一执行，单个实例失败不会跳过剩余实例；后台失败有有限重试。
+
+## ADR-020：桌面布局与详情入口
+
+响应式 240×280dp（3 条）和 320×380dp（5 条），超出显示“打开全部”，计数基于全部今日任务。完成点击区域 48dp，日/夜配色独立；实际桌面可能有额外留白或字体缩放影响。标题使用 actionStartActivity 直接打开 MainActivity 指定 id/date，独立 Intent data 避免不同任务 PendingIntent 混淆；完成回调不启动 Activity。脏草稿存在时保留当前编辑并提示，避免外部入口丢弃草稿。
+
+依据：[Glance 交互](https://developer.android.com/develop/ui/compose/glance/user-interaction)、[状态与更新](https://developer.android.com/develop/ui/compose/glance/glance-app-widget)、[发布说明](https://developer.android.com/jetpack/androidx/releases/glance)。这些文档提供框架用法，不作为 DailyFlow 的设备通过证据。

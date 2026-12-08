@@ -11,5 +11,6 @@ interface TaskRepository {
     suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = null
     suspend fun createTask(draft: TaskDraft): String = throw UnsupportedOperationException("Draft creation unavailable")
     suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope): Unit = throw UnsupportedOperationException("Draft editing unavailable")
+    suspend fun completeFromSnapshot(taskId: String, date: LocalDate, expectedCompleted: Boolean, expectedRevision: Long, target: Boolean, today: () -> LocalDate = { LocalDate.now() }): CompletionResult = throw UnsupportedOperationException("Snapshot completion unavailable")
     suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean)
 }

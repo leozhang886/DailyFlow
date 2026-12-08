@@ -1,39 +1,30 @@
-# DailyFlow Phase 2C 自动测试记录
+# DailyFlow Phase 2C-W 测试报告
 
-2026-10-27，Asia/Hong_Kong。最终：76 tests，0 failures，0 errors，0 skipped；Debug APK 构建成功。开发侧完成，不代表独立审计或设备验收通过。
+2026-10-27，Asia/Hong_Kong。最终 115 tests、0 failures、0 errors、0 skipped。原有 76 + 新增 39；Debug APK 和 Lint 构建成功。开发侧实测，不是独立审计或设备验收。
 
-| 测试类 | 数量 | 范围 |
+| 测试类 | 数量 | 结果 |
 | --- | ---: | --- |
-| RoomTaskRepositoryTest（原有） | 21 | CRUD、事务、每日状态、例外、重开持久化 |
-| RecurrenceEngineTest（原有） | 19 | 规则、日期边界 |
-| DailyViewModelTest（原有） | 3 | 每日状态、错误传播 |
-| FoundationActivityTest（原有） | 2 | Activity 与 Room 接线 |
-| MetadataRepositoryTest（新增） | 8 | 时间、优先级、单次覆盖、日期移动、校验、v1→v2 带数据迁移 |
-| TaskInteractionViewModelTest（新增） | 12 | 校验、取消、保存失败重试、范围、跨时区日历、加载失败重试 |
-| TaskUiDatabaseIntegrationTest（新增） | 4 | 实际 VM→Room→Flow 刷新、单次修改/删除、取消 |
-| CoreComposeInteractionTest（新增） | 7 | 实际 UI 节点输入/点击：创建、放弃草稿、单次编辑、日历取消、删除、完成撤销、整系列删除 |
-| 合计 | 76 | 全部通过，无跳过 |
+| MetadataRepositoryTest | 8 | 通过 |
+| RoomTaskRepositoryTest | 21 | 通过 |
+| TaskUiDatabaseIntegrationTest | 4 | 通过 |
+| RecurrenceEngineTest | 19 | 通过 |
+| FoundationActivityTest | 2 | 通过 |
+| CoreComposeInteractionTest | 7 | 通过 |
+| DailyViewModelTest | 3 | 通过 |
+| TaskInteractionViewModelTest | 12 | 通过 |
+| WidgetHostTest | 16 | 通过 |
+| WidgetRepositoryTest | 23 | 通过 |
 
-原有 45 项测试源文件和 schema v1 哈希保持不变：evidence/phase2c/baseline-verification.json。
+最终日志：evidence/phase2cw/12-final-regression-apk-lint.log（BUILD SUCCESSFUL in 1m 32s）。JUnit 原始 XML、汇总、源码快照、旧文件哈希对照在同目录。原 76 项源文件与 schema v1/v2 哈希保持不变。
 
-## 实际执行
+WidgetRepositoryTest：真实 Room/native SQLite，涵盖今日读取、完成撤销、重复按日隔离、App 共用状态、删除、跨天/事务内日期检查、20 个并发重复动作、旧按钮 ABA、多个实例快照/失败继续、重开持久化、v2→v3 带数据迁移、通知、时区/DST、读取/写入失败。
 
-本机 JDK 21、Gradle 8.9、AGP 8.7.3、Kotlin 2.0.21、SDK 35，离线运行。构建脚本校验源码后使用英文路径镜像，规避中文路径兼容问题。
+WidgetHostTest：实际 Glance RemoteViews 小/大/空/错误/夜间布局；实际渲染按钮点击→系统广播→ActionCallback→Room 完成与撤销，断言没有启动 Activity；标题点击的 Activity Intent、实际 ViewModel 详情加载、删除后导航、两个原生绑定实例的生产刷新入口、草稿保护和参数验证。多实例刷新适配器记录更新调用和数据库快照，不代表真实 Launcher 两个画面已同步。
 
-~~~text
-node scripts/build-local.mjs :app:testDebugUnitTest :app:assembleDebug -ProbolectricDependencyDir=[LOCAL_PATH]
-~~~
+Android Lint：0 Error/Fatal、21 Warning（依赖更新 14、新属性旧系统忽略 2、DataExtractionRules 1、Overdraw 2、HardcodedText 2），原始 XML/HTML/TXT 已保留。依赖版本保持与现有工程兼容，本轮使用在线解析新增依赖。
 
-最终日志 evidence/phase2c/11-isolated-host-regression.log：BUILD SUCCESSFUL in 50s。JUnit 原始 XML 位于 junit-results/；汇总 test-summary.json；构建源码快照 source-snapshot.json，均位于同一 evidence/phase2c 目录。
+初期失败及修复保留在 01—11 日志：缺少离线缓存、颜色 API 导入、虚拟时钟等待、点击包装节点/主循环和 Glance 注册映射缓存。没有删除、忽略或跳过失败测试。最后完整回归针对最终源码，而非旧 APK。
 
-## 失败与修复记录
+未执行 Android 模拟器、仪器化设备 UI、实际桌面/OEM/Doze/启动与升级测试；SDK 无 emulator，未使用 ADB。跨天采用注入时钟，持久化采用真实数据库重开，没有修改宿主系统或手机日期。主机测试无法替代视觉、手势、字体缩放、系统强杀恢复和调度时延验证。
 
-初期存在 Compose 控件名称、测试依赖版本和测试扩展导入错误，已修复。Compose 单用例通过后，整组曾在 Robolectric 等待 UI 空闲时超时；保留 08/10 与 checkpoint 日志。显式 PAUSED looper 后仍需按测试类分离 JVM；最终全量运行通过，没有删除或跳过失败用例，原有测试未改写。
-
-Compose 主机测试使用真实应用 UI 与 Room 数据库；native SQLite 在宿主机运行，不等于 Android 模拟器或真机。不能证明实际软键盘、手势、绘制、OEM 行为和系统进程恢复正确。
-
-## 未执行
-
-SDK 无 emulator；没有 Android 模拟器、仪器化 UI 或红米真机结果。没有使用 ADB。未进行性能、可访问性扫描、多字体/大小屏和视觉截图回归。日历选择提交、时间输入边界的端到端 UI 覆盖仍待扩展；已有日历 UTC/跨时区检查与取消 UI 测试。进程终止后恢复未保存草稿未实现。
-
-APK 包名、版本、API、签名、权限校验通过，证据为 evidence/phase2c/apk-*.txt。
+更多功能矩阵、校验值及风险见 [本轮报告](phase2cw-report.md)；完整使用说明见 [小组件说明](widget-implementation.md)。

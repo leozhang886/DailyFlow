@@ -50,6 +50,7 @@ data class TaskOccurrence(
     val scheduledMinute: Int? = null,
     val priority: Priority = Priority.NORMAL,
     val recurrence: RecurrenceRule? = null,
+    val stateRevision: Long = 0,
 )
 
 /** UI write model. Time is display-only in 2C, not an alarm. */
@@ -67,3 +68,6 @@ data class TaskDraft(
         require(rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
     }
 }
+
+/** Widget writes require a snapshot match; never invert the current DB value blindly. */
+enum class CompletionResult { APPLIED, STALE, MISSING, EXPIRED }
