@@ -65,7 +65,11 @@ fun ActionDialogs(ui: TaskInteractionState, model: DailyViewModel) {
             text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(prompt.task.title); Text(prompt.task.date.toString())
                 if(prompt.task.recurring) ScopeChoices(prompt.scope, ui.busy, model::selectDeleteScope)
-                Text(if(prompt.task.recurring && prompt.scope == EditScope.SERIES) "整个系列及其历史完成记录将被删除，无法撤销。" else "这条任务将被删除，无法撤销。", color = MaterialTheme.colorScheme.error)
+                Text(when {
+                    prompt.task.recurring && prompt.scope == EditScope.SERIES -> "整个系列及其历史完成记录将被删除，无法撤销。"
+                    prompt.task.recurring -> "仅删除这一天，可在重复管理的单日例外中恢复任务；该日完成记录不会恢复。"
+                    else -> "一次性任务及其完成记录将被删除，无法撤销。"
+                }, color = MaterialTheme.colorScheme.error)
                 ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             } },
             confirmButton = { TextButton(onClick = model::confirmDelete, enabled = !ui.busy,

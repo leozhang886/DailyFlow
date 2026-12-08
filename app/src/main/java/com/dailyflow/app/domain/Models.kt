@@ -62,12 +62,18 @@ data class TaskDraft(
     val priority: Priority = Priority.NORMAL,
     val rule: RecurrenceRule? = null,
 ) {
-    fun validate() {
+    fun validate(allowOutOfRuleDate: Boolean = false) {
         validateContent(title.trim(), note)
         require(scheduledMinute == null || scheduledMinute in 0..1439) { "时间无效" }
-        require(rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
+        require(allowOutOfRuleDate || rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
     }
 }
 
 /** Widget writes require a snapshot match; never invert the current DB value blindly. */
 enum class CompletionResult { APPLIED, STALE, MISSING, EXPIRED }
+
+
+data class RuleChange(val effectiveFrom: LocalDate, val rule: RecurrenceRule)
+data class SeriesSummary(val taskId: String, val title: String, val startDate: LocalDate, val rule: RecurrenceRule,
+    val revision: Long, val changes: List<RuleChange> = emptyList())
+data class TaskException(val taskId: String, val date: LocalDate, val deleted: Boolean, val title: String?)

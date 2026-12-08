@@ -4,6 +4,12 @@ import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
 
 interface TaskRepository {
+    fun observeSeries(): Flow<List<SeriesSummary>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    fun observeExceptions(taskId: String): Flow<List<TaskException>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    fun observeHistory(from: LocalDate, to: LocalDate): Flow<List<TaskOccurrence>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    suspend fun changeRecurrence(taskId: String, effectiveFrom: LocalDate, rule: RecurrenceRule, expectedRevision: Long,
+        today: () -> LocalDate = { LocalDate.now() }): Unit = throw UnsupportedOperationException()
+    suspend fun recoverException(taskId: String, date: LocalDate, restoreDeleted: Boolean): Unit = throw UnsupportedOperationException()
     fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>>
     suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule? = null): String
     suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope)

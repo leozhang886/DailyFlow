@@ -1,5 +1,8 @@
 package com.dailyflow.app.ui
 
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -14,11 +17,12 @@ import kotlinx.coroutines.launch
 data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null, val loading: Boolean = false, val readFailed: Boolean = false)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = Clock.systemDefaultZone()) : ViewModel() {
-    private val selected = MutableStateFlow(LocalDate.now(clock))
+class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = Clock.systemDefaultZone(), private val saved: SavedStateHandle = SavedStateHandle()) : ViewModel() {
+    private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
     private val actionError = MutableStateFlow<String?>(null)
     private val refresh = MutableStateFlow(0)
-    private val mutableInteraction = MutableStateFlow(TaskInteractionState())
+    private val restoredEditor = DraftStateCodec.decodeEditor(saved["editorDraft"])
+    private val mutableInteraction = MutableStateFlow(restoredEditor?.let { TaskInteractionState(page=TaskPage.EDITOR,editor=it,message="已恢复未保存的任务草稿") } ?: TaskInteractionState())
     val interaction: StateFlow<TaskInteractionState> = mutableInteraction.asStateFlow()
     private val pending = MutableStateFlow<Set<String>>(emptySet())
     val completionPending: StateFlow<Set<String>> = pending.asStateFlow()
@@ -30,7 +34,8 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     val state: StateFlow<DayUiState> = combine(dayData, actionError) { data, error -> data.copy(error = error ?: data.error) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value))
 
-    fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date }
+    init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
+    fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date; saved["selectedDate"]=date.toString() }
     fun today() = selectDate(LocalDate.now(clock))
     fun previousDay() = selectDate(selected.value.minusDays(1))
     fun nextDay() = selectDate(selected.value.plusDays(1))
@@ -127,7 +132,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         val current = interaction.value
         val editor = current.editor ?: return
         if (current.busy) return
-        try { editor.draft.validate() }
+        try { editor.draft.validate(allowOutOfRuleDate=editor.taskId!=null && editor.scope==EditScope.SINGLE) }
         catch (invalid: IllegalArgumentException) {
             mutableInteraction.value = current.copy(editor = editor.copy(validationError = invalid.message)); return
         }
@@ -194,6 +199,11 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         }
     }
     class Factory(private val repository: TaskRepository) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>,extras: CreationExtras): T {
+            require(modelClass.isAssignableFrom(DailyViewModel::class.java))
+            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() }) as T
+        }
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))

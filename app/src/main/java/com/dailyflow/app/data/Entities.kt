@@ -77,6 +77,7 @@ class RoomConverters {
 data class DailyTaskRow(
     @Embedded val task: TaskEntity,
     @Embedded(prefix = "rule_") val rule: RecurrenceRuleEntity?,
+    val ruleAnchor: LocalDate,
     val dayCompleted: Boolean?,
     val exceptionId: String?,
     val titleOverride: String?,
@@ -85,3 +86,11 @@ data class DailyTaskRow(
     val timeOverridden: Boolean?,
     val priorityOverride: Priority?,
 )
+
+@Entity(tableName = "recurrence_versions", primaryKeys = ["taskId", "effectiveFrom"], foreignKeys = [ForeignKey(
+    entity = TaskEntity::class, parentColumns = ["id"], childColumns = ["taskId"], onDelete = ForeignKey.CASCADE
+)])
+data class RecurrenceVersionEntity(val taskId: String, val effectiveFrom: LocalDate, val frequency: Frequency,
+    val interval: Int, val weekdayMask: Int, val untilDate: LocalDate?) {
+    fun toDomain() = RecurrenceRuleEntity(taskId,frequency,interval,weekdayMask,untilDate).toDomain()
+}

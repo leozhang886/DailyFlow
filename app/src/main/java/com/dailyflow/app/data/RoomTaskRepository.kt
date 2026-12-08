@@ -12,13 +12,58 @@ import kotlinx.coroutines.flow.map
 class RoomTaskRepository(private val database: DailyFlowDatabase, private val clock: Clock = Clock.systemUTC()) : TaskRepository {
     private val dao = database.taskDao()
 
-    override fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>> = dao.observeDayCandidates(date)
-        .map { rows -> rows.filter { RecurrenceEngine.occursOn(it.task.startDate, it.rule?.toDomain(), date) }
-            .map { row -> TaskOccurrence(row.task.id, date, row.titleOverride ?: row.task.title,
-                row.noteOverride ?: row.task.note, row.dayCompleted ?: false, row.rule != null, row.exceptionId != null,
-                if (row.timeOverridden == true) row.scheduledMinuteOverride else row.task.scheduledMinute,
-                row.priorityOverride ?: row.task.priority, row.rule?.toDomain(), row.task.stateRevision) } }
-        .distinctUntilChanged()
+    private fun resolveDay(rows: List<DailyTaskRow>, date: LocalDate): List<TaskOccurrence> = rows
+        .filter { RecurrenceEngine.occursOn(it.ruleAnchor,it.rule?.toDomain(),date) || it.dayCompleted==true || it.exceptionId!=null }
+        .map { row -> TaskOccurrence(row.task.id,date,row.titleOverride?:row.task.title,row.noteOverride?:row.task.note,
+            row.dayCompleted?:false,row.rule!=null,row.exceptionId!=null,
+            if(row.timeOverridden==true)row.scheduledMinuteOverride else row.task.scheduledMinute,
+            row.priorityOverride?:row.task.priority,row.rule?.toDomain(),row.task.stateRevision) }
+    override fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>> = dao.observeDayCandidates(date).map { resolveDay(it,date) }.distinctUntilChanged()
+    override fun observeSeries(): Flow<List<SeriesSummary>> = dao.observePlanningSignal().map {
+        database.withTransaction { dao.allSeries().map { task -> SeriesSummary(task.id,task.title,task.startDate,
+            requireNotNull(dao.rule(task.id)).toDomain(),task.stateRevision,dao.versions(task.id).map { RuleChange(it.effectiveFrom,it.toDomain()) }) } }
+    }.distinctUntilChanged()
+    override fun observeExceptions(taskId: String): Flow<List<TaskException>> = dao.observeExceptions(taskId)
+        .map { rows -> rows.map { TaskException(it.taskId,it.date,it.deleted,it.titleOverride) } }.distinctUntilChanged()
+    override fun observeHistory(from: LocalDate,to: LocalDate): Flow<List<TaskOccurrence>> {
+        require(to>=from && java.time.temporal.ChronoUnit.DAYS.between(from,to)<31) { "历史查询范围为 1—31 天" }
+        return dao.observePlanningSignal().map { database.withTransaction {
+            val result=mutableListOf<TaskOccurrence>();var day=from
+            while(day<=to) { result.addAll(resolveDay(dao.getDayCandidates(day),day));if(day==to)break;day=day.plusDays(1) }
+            result
+        } }.distinctUntilChanged()
+    }
+    override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) = database.withTransaction {
+        val task=requireNotNull(dao.task(taskId)) { "任务不存在" }
+        requireNotNull(dao.rule(taskId)) { "仅重复任务可修改规则" }
+        require(effectiveFrom>=today() && effectiveFrom>=task.startDate) { "生效日不得早于今天或系列开始日" }
+        require(rule.untilDate==null || rule.untilDate>=effectiveFrom) { "结束日不得早于生效日" }
+        require(task.stateRevision==expectedRevision) { "数据已变化，请重新打开规则页面" }
+        val entity=RecurrenceRuleEntity.from(taskId,rule)
+        dao.deleteFutureVersions(taskId,effectiveFrom)
+        dao.insertVersion(RecurrenceVersionEntity(taskId,effectiveFrom,entity.frequency,entity.interval,entity.weekdayMask,entity.untilDate))
+        bumpRevision(task)
+    }
+    override suspend fun recoverException(taskId: String,date: LocalDate,restoreDeleted: Boolean) = database.withTransaction {
+        val task=requireNotNull(dao.task(taskId)) { "任务不存在" }
+        val exception=requireNotNull(dao.exception(taskId,date)) { "该日例外已变化，请刷新" }
+        require(exception.deleted==restoreDeleted) { "该日例外已变化，请刷新" }
+        if(restoreDeleted)dao.saveException(exception.copy(deleted=false,updatedAt=clock.millis()))
+        else dao.deleteException(taskId,date)
+        bumpRevision(task)
+    }
+    private suspend fun bumpRevision(task: TaskEntity) {
+        check(task.stateRevision<Long.MAX_VALUE)
+        dao.updateTask(task.copy(stateRevision=task.stateRevision+1,updatedAt=clock.millis()))
+    }
+    private suspend fun occurrenceValid(id: String,date: LocalDate): Boolean {
+        val task=dao.task(id)?:return false
+        val ex=dao.exception(id,date)
+        if(ex?.deleted==true)return false
+        val version=dao.version(id,date)
+        val rule=version?.toDomain()?:dao.rule(id)?.toDomain()
+        return RecurrenceEngine.occursOn(version?.effectiveFrom?:task.startDate,rule,date) || ex!=null || dao.dayState(id,date)?.completed==true
+    }
 
     override suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule?): String =
         createTask(TaskDraft(title, note, date, rule = rule))
@@ -38,7 +83,7 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
     override suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = database.withTransaction {
         val task = dao.task(taskId) ?: return@withTransaction null
         requireOccurrence(taskId, date)
-        val rule = dao.rule(taskId)?.toDomain()
+        val rule = if(scope==EditScope.SINGLE) dao.version(taskId,date)?.toDomain()?:dao.rule(taskId)?.toDomain() else dao.rule(taskId)?.toDomain()
         val single = scope == EditScope.SINGLE && rule != null
         val exception = if (single) dao.exception(taskId, date) else null
         TaskDraft(exception?.titleOverride ?: task.title, exception?.noteOverride ?: task.note,
@@ -48,10 +93,10 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
     }
 
     override suspend fun updateTask(taskId: String, occurrenceDate: LocalDate, draft: TaskDraft, scope: EditScope) = database.withTransaction {
-        draft.validate()
+        draft.validate(allowOutOfRuleDate = scope == EditScope.SINGLE)
         requireOccurrence(taskId, occurrenceDate)
         val task = requireNotNull(dao.task(taskId))
-        val rule = dao.rule(taskId)?.toDomain()
+        val rule = if(scope==EditScope.SINGLE) dao.version(taskId,occurrenceDate)?.toDomain()?:dao.rule(taskId)?.toDomain() else dao.rule(taskId)?.toDomain()
         require(draft.rule == rule) { "本阶段不修改既有重复规则" }
         if (rule != null) require(draft.date == if (scope == EditScope.SINGLE) occurrenceDate else task.startDate) { "重复任务日期在本阶段保持固定" }
         if (rule != null && scope == EditScope.SINGLE) {
@@ -69,9 +114,7 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
     }
 
     private suspend fun requireOccurrence(id: String, date: LocalDate) {
-        val task = requireNotNull(dao.task(id)) { "任务不存在" }
-        require(RecurrenceEngine.occursOn(task.startDate, dao.rule(id)?.toDomain(), date) &&
-            dao.exception(id, date)?.deleted != true) { "该日期没有有效任务" }
+        require(occurrenceValid(id,date)) { "该日期没有有效任务" }
     }
 
     override suspend fun setCompleted(taskId: String, date: LocalDate, completed: Boolean) = database.withTransaction {
@@ -83,8 +126,7 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
         expectedRevision: Long, target: Boolean, today: () -> LocalDate): CompletionResult = database.withTransaction {
         if (date != today()) return@withTransaction CompletionResult.EXPIRED
         val task = dao.task(taskId) ?: return@withTransaction CompletionResult.MISSING
-        if (!RecurrenceEngine.occursOn(task.startDate, dao.rule(taskId)?.toDomain(), date) ||
-            dao.exception(taskId, date)?.deleted == true) return@withTransaction CompletionResult.MISSING
+        if (!occurrenceValid(taskId,date)) return@withTransaction CompletionResult.MISSING
         val actual = dao.dayState(taskId, date)?.completed ?: false
         if (task.stateRevision != expectedRevision || actual != expectedCompleted || target == expectedCompleted)
             return@withTransaction CompletionResult.STALE

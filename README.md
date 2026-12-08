@@ -1,32 +1,30 @@
 # DailyFlow
 
-纯本地 Android 每日清单：Kotlin、Compose、Material 3、Room、MVVM、Repository、Flow/Coroutines。
+纯本地 Android 每日清单，Kotlin + Compose/Material 3 + Room + MVVM/Repository + Flow/Coroutines，Glance 桌面小组件可直接完成/撤销并保存到同一数据库。
 
-Phase 2C-W 开发侧完成。0.2.1-widget（versionCode 3）Debug APK 已构建，115/115 主机测试通过（原有 76 + 新增 39），Android Lint 0 错误、21 警告；签名和包名验证通过。无 INTERNET 权限。
+Phase 2D 开发侧完成：0.3.0-repeat-history（versionCode 4）Debug APK 已构建，156/156 主机测试通过（原有 115 + 新增 41），Lint 0 错误/18 警告。包名和签名保持不变，无 INTERNET 权限。未完成模拟器、真机或澎湃OS验证，不是正式稳定版。
 
-已具备任务新建/编辑/详情/日历/完成撤销/删除确认，以及桌面 Glance 今日清单。小组件直接完成或撤销并写入同一 Room，无需打开 App；标题点击打开对应任务详情。小/大布局显示 3/5 条，所有今日任务参与计数；支持日夜配色、空/错误状态与多实例刷新。
+新增重复管理、单日例外恢复、按月历史和系统保存状态草稿恢复。重复规则从指定日期起生效，保留之前日程、已有完成和例外；每天/每周可设置间隔、周几、结束日期。清除单日修改保留完成状态；单次删除恢复为未完成。历史不是不可变内容审计日志，明确的整系列内容编辑/删除仍影响历史。
 
-重复任务按具体日期保存完成状态；按钮携带日期和修订号，防止过期和重复点击反转新状态。schema v3 为增量升级，保留 v1/v2 数据与迁移链。
+任务和规则草稿在系统提供保存状态时恢复，不在恢复时提交数据库；不保证强制停止、移除任务、重启后的永久草稿恢复。桌面后台刷新和实际布局仍受系统/OEM影响，未设备实测。
 
-## 编译与使用
+## 编译与文件
 
-源码解压到英文路径，以 Android Studio 打开；使用 JDK 17/21 与 SDK 35，首次构建需获取依赖。
+用 Android Studio 打开英文路径下的工程，配置 JDK 17/21、SDK 35，首次构建需下载依赖：
 
 ~~~powershell
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
 ~~~
 
-APK 位于 app/build/outputs/apk/debug/app-debug.apk。桌面可从小组件列表添加“DailyFlow 今日清单”，拖动边缘调整尺寸。此说明不要求用户人工执行验收。
+交付直接保存在本机 DailyFlow/deliverables，含新版 APK、源码、报告及 SHA-256。0.2.1-widget APK 保留原字节；不要卸载来升级，也不要假定旧 APK 可以读取已升级的 schema v4。
 
-115 项测试包括实际 Glance RemoteViews 按钮→广播→Room 完成/撤销、无 Activity 启动断言，以及真实数据库迁移/重开。没有 Android 模拟器、真机或澎湃OS验证；实际桌面调度、大小屏/字体/软键盘与视觉体验未验收。省电策略可能延迟午夜画面更新，旧日期操作会拒绝写库。未保存草稿的进程终止恢复尚未实现。
-
-- [本轮阶段报告与风险](docs/phase2cw-report.md)
-- [小组件实现与使用说明](docs/widget-implementation.md)
+- [本轮阶段报告](docs/phase2d-report.md)
 - [自动测试](docs/test-report.md)
-- [编译与安装](docs/build-and-install.md)
-- [产品决策](docs/decisions.md)
+- [编译与可选安装](docs/build-and-install.md)
+- [规则与恢复决策](docs/decisions.md)
 - [架构](docs/architecture.md)
 - [功能规范](docs/feature-specification.md)
-- [计划](docs/project-plan.md)
+- [桌面组件](docs/widget-implementation.md)
+- [项目计划](docs/project-plan.md)
 
-Phase 1 保持“静态研究范围完成，真机验证由用户主动豁免”；A—J 为“未执行，用户决定跳过”。不连接手机，不操作原应用，不宣称复刻一致。原研究证据保留本地，源码交付排除原 APK、反编译原件、私钥、个人配置和用户数据库。本轮不进入下一阶段。
+Phase 1 保持静态研究完成、真机验证由用户主动豁免，A—J 记跳过、不记通过。不连接手机、不使用 ADB、不再逆向。原始研究、用户数据库、私钥、缓存和个人配置不进入源码 ZIP。本轮不进入 2E。

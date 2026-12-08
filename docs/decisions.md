@@ -44,3 +44,34 @@ Doze、强制停止和 OEM 限制可能延迟画面变化，不保证午夜整�
 响应式 240×280dp（3 条）和 320×380dp（5 条），超出显示“打开全部”，计数基于全部今日任务。完成点击区域 48dp，日/夜配色独立；实际桌面可能有额外留白或字体缩放影响。标题使用 actionStartActivity 直接打开 MainActivity 指定 id/date，独立 Intent data 避免不同任务 PendingIntent 混淆；完成回调不启动 Activity。脏草稿存在时保留当前编辑并提示，避免外部入口丢弃草稿。
 
 依据：[Glance 交互](https://developer.android.com/develop/ui/compose/glance/user-interaction)、[状态与更新](https://developer.android.com/develop/ui/compose/glance/glance-app-widget)、[发布说明](https://developer.android.com/jetpack/androidx/releases/glance)。这些文档提供框架用法，不作为 DailyFlow 的设备通过证据。
+
+
+## ADR-021：Phase 2D 采用从生效日起的规则版本
+
+规则编辑只允许从今天或未来生效，并且不早于系列开始日；每日/每周、1—365 的界面间隔、周几与可选结束日期均可修改。旧 recurrence_rules 作为初始版本保留，schema v4 新增 recurrence_versions，不重写原表数据。新版本以生效日/所在周作为间隔起点。保存会替换该日及以后的未来版本，保留更早版本，并先明确确认。
+
+任务内容编辑仍沿用原单次/整个系列界面；整个系列内容编辑继续显式提示包含历史。这与新规则编辑的“从生效日起”不同，不能将其混淆。普通任务转为重复、反向转换、月/年规则不属于本轮。
+
+## ADR-022：已完成与单日例外不因规则变化消失
+
+当日有完成记录或未删除的单日例外时，即使新规则不再包含该日，仍保留独立实例。可以单独编辑该实例；清除单日修改后，若不符合规则且未完成，会从清单消失，确认文案明确告知。完成状态仍唯一存于 task_day_states；规则及例外恢复均递增已有 stateRevision，使旧小组件按钮失效后刷新。
+
+单次删除沿用 0.2.1 合约：删除该日完成记录。恢复单次删除恢复为未完成，不能假装恢复不存在的完成证据。清除单日内容覆盖则保留完成状态。整个系列删除仍不可恢复，并包含历史，继续要求明确范围确认。
+
+## ADR-023：历史记录是按月派生的每日清单
+
+历史页展示今天以前的任务，按月最多查询 31 天，保留日期独立完成/未完成状态，并可进入该日详情。规则版本保护生效日前的日程；历史内容不是不可变审计快照，明确的整个系列内容编辑/删除仍可能改变过去的内容。未引入无限未来实例或第二份完成状态。
+
+## ADR-024：任务与规则草稿的系统保存状态恢复
+
+采用 SavedStateHandle + 版本化的小型 Base64 字符串，保存编辑内容、原值、日期、时间、优先级、规则、操作范围和必要版本信息。正常合法表单在大小限制内，编码原始数据上限 32KB；异常或过大的状态拒绝恢复，不能让坏状态导致崩溃。不保存 busy、确认弹窗或假成功状态；恢复草稿不写任务数据库，保存/丢弃后清除草稿。
+
+适用于系统保存任务状态后进行的 Activity/进程重建；不承诺强制停止、移除最近任务、清除数据、卸载或重启后的永久草稿恢复。这不是新增草稿数据库。[官方保存状态说明](https://developer.android.com/topic/libraries/architecture/saving-states)说明了 SavedStateHandle 的能力与限制。本轮有主机 SavedStateHandle 及实际 Activity SavedStateRegistry 重建测试，没有设备系统杀进程测试。
+
+## ADR-025：处理有实际意义的 Lint 警告
+
+延续纯本地与 allowBackup=false，追加 fullBackupContent=false 及 Android 12+ 的 cloud-backup/device-transfer 全域排除；不新增自动备份或恢复功能。将两处 XML 小组件占位文案移至 string 资源。依赖更新提示不通过整体升级工具链来消除；尺寸属性在旧系统忽略有原有 minWidth/minHeight 回退。
+
+依据：[Android Auto Backup](https://developer.android.com/identity/data/autobackup)、[Android 12 备份差异](https://developer.android.com/about/versions/12/behavior-changes-12)。配置与 Lint 通过不代表所有 OEM 已实测遵守。
+
+规则界面没有实际修改时不允许保存，避免空保存意外重置间隔起点；有修改后仍须预览并确认。

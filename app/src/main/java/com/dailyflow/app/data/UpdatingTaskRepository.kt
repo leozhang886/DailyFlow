@@ -5,6 +5,12 @@ import java.time.LocalDate
 
 /** Notify after commit, never turn a committed task write into a reported save failure. */
 class UpdatingTaskRepository(private val delegate: TaskRepository, private val changed: () -> Unit) : TaskRepository by delegate {
+    override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) {
+        delegate.changeRecurrence(taskId,effectiveFrom,rule,expectedRevision,today);notifyChanged()
+    }
+    override suspend fun recoverException(taskId: String,date: LocalDate,restoreDeleted: Boolean) {
+        delegate.recoverException(taskId,date,restoreDeleted);notifyChanged()
+    }
     private fun notifyChanged() { try { changed() } catch (_: Exception) { /* periodic refresh remains a fallback */ } }
     override suspend fun create(title: String, note: String, date: LocalDate, rule: RecurrenceRule?): String =
         delegate.create(title, note, date, rule).also { notifyChanged() }

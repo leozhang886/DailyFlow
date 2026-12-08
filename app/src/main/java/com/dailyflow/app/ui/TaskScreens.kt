@@ -29,7 +29,9 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DailyFlowApp(model: DailyViewModel) {
+fun DailyFlowApp(model: DailyViewModel, planner: PlanningViewModel) {
+    val planning by planner.state.collectAsStateWithLifecycle()
+    if(planning.page!=null) { PlanningScreen(planner) { planner.closeAll(); model.selectDate(it.date); model.openDetails(it) };return }
     val day by model.state.collectAsStateWithLifecycle()
     val ui by model.interaction.collectAsStateWithLifecycle()
     val pending by model.completionPending.collectAsStateWithLifecycle()
@@ -53,7 +55,7 @@ fun DailyFlowApp(model: DailyViewModel) {
         } }
     ) { padding ->
         when(ui.page) {
-            TaskPage.LIST -> DayList(day, pending, Modifier.padding(padding), model, { calendar = true })
+            TaskPage.LIST -> Column(Modifier.padding(padding)) { Row(Modifier.fillMaxWidth().padding(horizontal=16.dp)) { TextButton(onClick=planner::openManage,modifier=Modifier.testTag("openPlanning")){Text("重复管理")};TextButton(onClick=planner::openHistory,modifier=Modifier.testTag("openHistory")){Text("历史记录")} };DayList(day,pending,Modifier.weight(1f),model,{calendar=true}) }
             TaskPage.DETAILS -> {
                 val initial = ui.detail
                 val live = day.tasks.firstOrNull { it.taskId == initial?.taskId && it.date == initial?.date } ?: initial
@@ -146,7 +148,7 @@ private fun TaskEditor(editor: EditorState, ui: TaskInteractionState, modifier: 
         OutlinedTextField(value = draft.note, onValueChange = model::setNote, label = { Text("备注") }, minLines = 3, maxLines = 6,
             enabled = !ui.busy, modifier = Modifier.fillMaxWidth().testTag("taskNote"), supportingText = { Text(draft.note.length.toString()+" / 4000") })
         OutlinedButton(onClick = { datePicker = true }, enabled = !ui.busy && !editor.dateLocked, modifier = Modifier.fillMaxWidth().testTag("editorDate")) { Text("日期："+draft.date) }
-        if(editor.dateLocked) Text("重复任务日期与规则暂不移动，仅修改所选范围的内容。", style = MaterialTheme.typography.bodySmall)
+        if(editor.dateLocked) Text("此页修改内容；间隔、周几及结束日期请到重复管理修改。", style = MaterialTheme.typography.bodySmall)
         OutlinedButton(onClick = { timePicker = true }, enabled = !ui.busy, modifier = Modifier.fillMaxWidth().testTag("editorTime")) { Text("时间："+timeLabel(draft.scheduledMinute)) }
         Text("优先级", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
