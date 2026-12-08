@@ -37,6 +37,12 @@ class RestoreSynchronizer(private val db: DailyFlowDatabase, private val directo
         val token = "$id.${BackupFormat.sha(file)}"
         return ReminderAlarmEntity(taskId = "_dailyflow_restore_sync_", date = LocalDate.now(clock), dueAt = clock.millis(), token = token, state = "RESTORE_PENDING", detail = "数据已提交，提醒与小组件同步待完成")
     }
+    internal fun journalVerified(marker: ReminderAlarmEntity): Boolean {
+        val parts = marker.token.split('.')
+        if (parts.size != 2 || !parts[0].matches(Regex("[0-9a-f]{32}")) || !parts[1].matches(Regex("[0-9a-f]{64}"))) return false
+        val file = File(directory, "sync-${parts[0]}.json")
+        return file.isFile && file.length() <= BackupFormat.MAX_DATA && BackupFormat.sha(file) == parts[1]
+    }
     suspend fun ready(): Boolean {
         val marker = db.reminderDao().alarm() ?: return true
         if (marker.state != "RESTORE_PENDING") return true
@@ -48,7 +54,7 @@ class RestoreSynchronizer(private val db: DailyFlowDatabase, private val directo
     private suspend fun finish(marker:ReminderAlarmEntity):Boolean {
         val parts = marker.token.split('.'); requireBackup(parts.size == 2 && parts[0].matches(Regex("[0-9a-f]{32}")) && parts[1].matches(Regex("[0-9a-f]{64}")), "恢复同步记录无效，已保留当前数据")
         val file = File(directory, "sync-${parts[0]}.json")
-        requireBackup(file.isFile && file.length() <= BackupFormat.MAX_DATA && BackupFormat.sha(file) == parts[1], "恢复同步记录缺失或损坏，已保留当前数据")
+        requireBackup(journalVerified(marker), "恢复同步记录缺失或损坏，已保留当前数据")
         var full = false; var old: ReminderAlarmEntity? = null; var resume: ReminderAlarmEntity? = null
         JsonReader(file.bufferedReader(Charsets.UTF_8)).use { r ->
             fun alarm(): ReminderAlarmEntity? {

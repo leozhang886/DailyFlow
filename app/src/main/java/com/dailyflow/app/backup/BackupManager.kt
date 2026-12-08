@@ -32,6 +32,7 @@ data class BackupReceipt(val bytes: Long, val createdAt: String, val records: Lo
 data class ImportPreview(val token: String, val manifest: BackupManifest, val bytes: Long, val sha256: String)
 data class ImportResult(val added: Long, val existing: Long, val conflicts: Long, val skipped: Long, val failed: Long = 0,
     val conflictGroups: Long = 0, val explanations: List<String> = emptyList(), val safetyLedgerRetained: Long = 0, val synchronizationPending: Boolean = false, val syncOutcome:ReminderSyncOutcome?=null)
+data class BackupSynchronizationState(val outcome: ReminderSyncOutcome, val restorePending: Boolean = false, val recoveryRequired: Boolean = false)
 internal data class PreparedImport(val preview: ImportPreview, val archive: File, val unpacked: UnpackedBackup, val stage: DailyFlowDatabase, val databaseName: String)
 
 /** App-scoped operation mutex plus the existing reminder coordinator protect every commit. */
@@ -81,10 +82,40 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         val sql = liveDatabase().openHelper.readableDatabase; BackupSchema.checkDatabase(sql)
         BackupSchema.tables.associate { table -> table.name to sql.query("SELECT count(*) FROM `${table.name}`").use { it.moveToFirst(); it.getLong(0) } }
     } } }
-    suspend fun retrySynchronizationResult():ReminderSyncOutcome = operation { engine().retrySynchronizationReport(synchronizer()::pendingState) }
-    fun synchronizationUpdates():Flow<ReminderSyncOutcome> = flow {
-        emitAll(liveDatabase().reminderDao().observeAlarm().map{engine().retrySynchronizationReport(synchronizer()::pendingState,performRetry=false)})
+    private fun synchronizationBlocked(db: DailyFlowDatabase): Boolean = ActiveDatabase.rescuePending(context) ||
+        db.openHelper.databaseName?.let { DatabaseOpenSafety.blocked(context, it) } == true
+    private fun blockedSynchronization() = BackupSynchronizationState(ReminderSyncOutcome(
+        com.dailyflow.app.reminders.ReminderSyncStatus.FAILED, failed = 1,
+        message = "数据库安全状态尚未确认，已停止系统同步。请保留应用数据，关闭并重新打开应用进入安全救援流程。"), recoveryRequired = true)
+    suspend fun retrySynchronizationResult():ReminderSyncOutcome = operation {
+        val current = synchronizationState()
+        if (current.recoveryRequired) current.outcome
+        else engine().retrySynchronizationReport(synchronizer()::pendingState)
     }
+    /** Reads durable state only; entering the page never replays a restore or schedules work. */
+    suspend fun synchronizationState(): BackupSynchronizationState = withContext(Dispatchers.IO) {
+        try {
+            if (ActiveDatabase.rescuePending(context) || synchronizationBlocked(liveDatabase())) return@withContext blockedSynchronization()
+            var restoring = false
+            var invalidJournal = false
+            val outcome = engine().retrySynchronizationReport({ alarm ->
+                restoring = alarm?.state == "RESTORE_PENDING"
+                if (restoring) invalidJournal = !synchronizer().journalVerified(requireNotNull(alarm))
+                synchronizer().pendingState(alarm)
+            }, performRetry = false)
+            // A failed DAO read may have activated the safety block inside the helper.
+            if (synchronizationBlocked(liveDatabase()) || (outcome.generation == null && outcome.failed > 0)) blockedSynchronization()
+            else if (invalidJournal) BackupSynchronizationState(ReminderSyncOutcome(
+                com.dailyflow.app.reminders.ReminderSyncStatus.FAILED, failed = 1,
+                message = "恢复同步记录缺失或校验失败，当前数据已保留。请保留备份与恢复记录，选择已验证备份进入安全救援；不要重复替换当前数据库。"), restorePending = true, recoveryRequired = true)
+            else BackupSynchronizationState(outcome, restorePending = restoring)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { blockedSynchronization() }
+    }
+    fun synchronizationUpdates():Flow<BackupSynchronizationState> = flow {
+        val initial = synchronizationState(); emit(initial)
+        if (!initial.recoveryRequired) emitAll(liveDatabase().reminderDao().observeAlarm().map { synchronizationState() })
+    }.flowOn(Dispatchers.IO)
     suspend fun retrySynchronization(): Boolean = retrySynchronizationResult().completed
     suspend fun requestRescue(token: String, confirmedTwice: Boolean, replaceFailed: Boolean = false) = operation {
         requireBackup(confirmedTwice, "救援恢复需要二次确认"); val p = current(token)
