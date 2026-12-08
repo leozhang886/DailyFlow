@@ -27,6 +27,7 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
             private var checked = false
             private var lease: DatabaseLease? = null
             private var sealed: File? = null
+            private var native: SupportSQLiteDatabase? = null
             @Synchronized private fun checkOriginal() {
                 if (checked) return
                 val name = configuration.name
@@ -46,8 +47,9 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
             @Synchronized private fun database(write:Boolean):SupportSQLiteDatabase {
                 if(checked && safetyIdentity!=null)requireBackup(!DatabaseOpenSafety.liveBlocked(safetyIdentity),DatabaseOpenSafety.MESSAGE)
                 checkOriginal()
-                try{val opened=if(write)delegate.writableDatabase else delegate.readableDatabase;fault("after-native-open");return opened}
-                catch(e:Exception){
+                val opened = try {
+                    (if (write) delegate.writableDatabase else delegate.readableDatabase).also { fault("after-native-open") }
+                } catch(e:Exception){
                     val protectedName=configuration.name?.takeIf(ActiveDatabase::validName)
                     if(protectedName!=null) {
                         DatabaseOpenSafety.block(configuration.context,protectedName,sealed,"NATIVE_OPEN_FAILED")
@@ -58,16 +60,28 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                     }
                     throw e
                 }
+                val name = configuration.name
+                if (native == null && name != null && ActiveDatabase.validName(name)) {
+                    DatabaseFileLifecycle.maintain(configuration.context, name, opened, sealed)
+                }
+                native = opened
+                return opened
             }
             override val writableDatabase: SupportSQLiteDatabase get() = database(true)
             override val readableDatabase: SupportSQLiteDatabase get() = database(false)
             @Synchronized override fun close() {
                 // A known damaged live connection must not checkpoint/delete WAL on close.
                 if(checked && safetyIdentity!=null)requireBackup(!DatabaseOpenSafety.liveBlocked(safetyIdentity),DatabaseOpenSafety.MESSAGE)
+                val name = configuration.name
+                val seal = sealed
+                val normal = name != null && seal != null && native?.let {
+                    DatabaseFileLifecycle.healthy(configuration.context, name, it)
+                } == true
                 try { delegate.close() } catch(e:Exception) {
                     configuration.name?.takeIf(ActiveDatabase::validName)?.let{DatabaseOpenSafety.block(configuration.context,it,sealed,"NATIVE_CLOSE_FAILED")};throw e
                 }
-                lease?.close();lease=null;checked=false
+                if (normal) try { SealRetention.closed(checkNotNull(seal)) } catch (_: Exception) { }
+                lease?.close();lease=null;checked=false;native=null;sealed=null
             }
         }
     }

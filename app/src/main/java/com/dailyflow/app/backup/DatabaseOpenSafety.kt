@@ -41,8 +41,10 @@ internal object DatabaseOpenSafety {
         val directory=File(context.filesDir,"data-rescue/preflight-${UUID.randomUUID().toString().replace("-","")}")
         requireBackup(directory.mkdirs(),MESSAGE)
         var image:File?=null
-        fun state(value:String,code:String="",counts:JSONObject?=null,reason:String?=null) {
-            val json=JSONObject().put("format",1).put("state",value).put("code",code)
+        val createdAt = System.currentTimeMillis()
+        fun state(value:String,code:String="",counts:JSONObject?=null,reason:String?=null, proof:JSONObject?=null) {
+            val json=(proof ?: JSONObject()).put("format",1).put("state",value).put("code",code)
+                .put("operationId",directory.name.removePrefix("preflight-")).put("source",name).put("createdAt",createdAt)
             counts?.let{json.put("recordCounts",it)}
             reason?.let{json.put("reason",it)}
             ActiveDatabase.writeAtomic(AtomicFile(File(directory,"status.json")),json.toString().toByteArray(Charsets.UTF_8))
@@ -76,6 +78,8 @@ internal object DatabaseOpenSafety {
             val wal=File(directory,main.name+"-wal").takeIf{it.isFile}
             val result=WalEvidence.materialize(File(directory,main.name),wal,image!!,available)
             fault("before-copy-check")
+            val proof = JSONObject().put("imageSha256", BackupFormat.sha(image!!))
+                .put("manifestSha256", BackupFormat.sha(manifest))
             val opened=SQLiteDatabase.openDatabase(image!!.path,null,SQLiteDatabase.OPEN_READWRITE,DatabaseErrorHandler { })
             val counts=opened.use{database->
                 database.rawQuery("PRAGMA integrity_check",null).use{requireBackup(it.moveToFirst() && it.getString(0)=="ok" && !it.moveToNext(),"副本完整性检查失败")}
@@ -86,12 +90,18 @@ internal object DatabaseOpenSafety {
                 val expected=BackupSchema.tables.filter{table->when(table.name){"recurrence_versions"->database.version>=4;"reminder_rules","reminder_overrides","reminder_deliveries","reminder_alarm"->database.version>=5;else->true}}.map{it.name}.toSet()
                 val actual=mutableSetOf<String>();database.rawQuery("SELECT name FROM sqlite_master WHERE type='table'",null).use{c->while(c.moveToNext()){val t=c.getString(0);if(!t.startsWith("sqlite_") && t !in setOf("android_metadata","room_master_table","room_table_modification_log"))actual.add(t)}}
                 requireBackup(actual==expected,"副本用户表不完整或存在未知表")
+                val unsafe = database.version == 5 && database.rawQuery("SELECT state FROM reminder_alarm", null).use { cursor ->
+                    var found = false
+                    while (cursor.moveToNext()) if (cursor.getString(0) in DatabaseFileLifecycle.unsafeAlarmStates) found = true
+                    found
+                }
+                proof.put("schema", database.version).put("hasUnsafeAlarm", unsafe)
                 val rows=JSONObject()
                 for(table in expected){var count=0L;database.rawQuery("SELECT * FROM `$table`",null).use{c->while(c.moveToNext()){for(i in 0 until c.columnCount)if(!c.isNull(i)){if(c.getType(i)==android.database.Cursor.FIELD_TYPE_STRING)c.getString(i) else c.getLong(i)};count++}};rows.put(table,count)}
                 rows
             }
             fault("before-native-open");unchanged()
-            state("VALIDATED_FOR_OPEN","WAL_FRAMES_${result.frames}",counts)
+            state("VALIDATED_FOR_OPEN","WAL_FRAMES_${result.frames}",counts,proof=proof)
             marker(context,name).delete() // Only the provisional blocker. The immutable evidence is retained.
             liveBlocks[DatabaseLease.key(context,name)]=false
             return directory

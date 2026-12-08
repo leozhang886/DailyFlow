@@ -142,7 +142,7 @@ object BackupFormat {
         w.name("description").value("DailyFlow全部用户表的逻辑快照；运行游标恢复时重建，不含系统句柄或缓存")
         w.name("recordCounts").beginObject(); m.counts.forEach { (name, count) -> w.name(name).value(count) }; w.endObject().name("dataSha256").value(m.dataSha256).endObject()
     } }.toString().toByteArray(Charsets.UTF_8)
-    private fun readManifest(file: File): BackupManifest = reader(file).use { r ->
+    internal fun readManifest(file: File): BackupManifest = reader(file).use { r ->
         fun number(): Long { requireBackup(r.peek() == JsonToken.NUMBER); val text = r.nextString(); requireBackup(text.matches(Regex("-?(0|[1-9][0-9]*)"))); return text.toLongOrNull() ?: throw BackupFailure("整数超出支持范围") }
         fun text(): String { requireBackup(r.peek() == JsonToken.STRING); return r.nextString() }
         val fields = mutableSetOf<String>(); var format = -1; var schema = -1; var app = ""; var code = -1L; var created = ""; var hash = ""; val counts = linkedMapOf<String, Long>()

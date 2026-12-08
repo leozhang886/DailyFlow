@@ -30,6 +30,10 @@ object DamageRescue {
         return JSONObject(file.openRead().use { it.readBytes() }.toString(Charsets.UTF_8)).also { requireBackup(it.getInt("format") == 1) }
     }
     fun queue(context: Context, archive: File, preview: ImportPreview, replaceFailed: Boolean = false) {
+        DatabaseFileLifecycle.acquire(context).use { queueWithLease(context, archive, preview, replaceFailed, it) }
+    }
+    internal fun queueWithLease(context: Context, archive: File, preview: ImportPreview, replaceFailed: Boolean, lease: DatabaseLease) {
+        DatabaseFileLifecycle.requireHeld(context, lease)
         val directory = root(context)
         if (ActiveDatabase.rescuePending(context)) {
             requireBackup(replaceFailed, "已有救援计划，未覆盖原记录")
@@ -56,7 +60,7 @@ object DamageRescue {
     }
     suspend fun perform(context: Context, coldStart: Boolean, progress: (String) -> Unit = {}, freeBytes: () -> Long = { BackupDiskSpace.available(context) }, fault: (String) -> Unit = {}): RescueResult = withContext(Dispatchers.IO) {
         requireBackup(coldStart, "请完全关闭后重新打开应用；当前进程仍持有数据库，不进行原件操作")
-        val leases=mutableListOf<DatabaseLease>()
+        val leases=mutableListOf(DatabaseFileLifecycle.acquire(context))
         try {
             val directory = root(context); val request = readRequest(context); val id = request.getString("id"); requireBackup(id.matches(Regex("[0-9a-f]{32}")))
             val archiveName = request.getString("archive"); requireBackup(archiveName == "incoming-$id.dfbackup")

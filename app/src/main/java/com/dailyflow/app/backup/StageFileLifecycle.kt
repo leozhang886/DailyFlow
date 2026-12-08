@@ -1,0 +1,220 @@
+package com.dailyflow.app.backup
+
+import android.content.Context
+import android.database.Cursor
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
+import java.io.File
+import org.json.JSONObject
+
+internal enum class StagePhase { CREATED, WRITING, VALIDATING, READY, COMMITTING, COMMITTED, CLEANUP_PENDING }
+
+/** Only this code owns the durable import inputs. SQLite sidecars are never manually removed. */
+internal class StageFileLifecycle private constructor(
+    private val context: Context,
+    private val folder: File,
+    private val metadata: JSONObject
+) {
+    val input = File(folder, "input")
+    val name: String get() = metadata.getString("database")
+    private val record = File(folder, "state.json")
+    private val phase get() = StagePhase.valueOf(metadata.getString("state"))
+
+    fun bindInput(unpacked: UnpackedBackup) {
+        requireBackup(unpacked.archiveSha256 == metadata.getString("archiveSha256"))
+        metadata.put("inputFiles", DatabaseFileLifecycle.inventory(input.listFiles()!!.toList()))
+        transition(StagePhase.WRITING)
+    }
+
+    fun transition(next: StagePhase, restoreToken: String? = null, snapshot: File? = null) {
+        if (next == StagePhase.COMMITTING && phase == StagePhase.COMMITTING) {
+            metadata.optString("preRestoreSnapshot").takeIf { it.isNotEmpty() }?.let { previous ->
+                val attempts = metadata.optJSONArray("uncertainSnapshots") ?: org.json.JSONArray()
+                attempts.put(previous)
+                metadata.put("uncertainSnapshots", attempts)
+            }
+        }
+        restoreToken?.let {
+            metadata.remove("preRestoreSnapshot")
+            metadata.remove("preRestoreSnapshotSha256")
+            metadata.put("restoreOperation", it)
+        }
+        snapshot?.let {
+            metadata.put("preRestoreSnapshot", it.name).put("preRestoreSnapshotSha256", BackupFormat.sha(it))
+        }
+        metadata.put("state", next.name)
+        DatabaseFileLifecycle.write(record, metadata)
+    }
+
+    fun attestClosed(discardRequested: Boolean): Boolean {
+        if (phase !in setOf(StagePhase.READY, StagePhase.COMMITTED, StagePhase.CLEANUP_PENDING)) return false
+        return DatabaseLease.acquire(context, name).use {
+            val main = context.getDatabasePath(name)
+            if (DatabaseFileLifecycle.group(main) != listOf(main) || !DatabaseFileLifecycle.regular(main)) return false
+            metadata.put("closedDatabaseSha256", BackupFormat.sha(main))
+            transition(if (discardRequested) StagePhase.CLEANUP_PENDING else phase)
+            true
+        }
+    }
+
+    private fun checkedInput(): BackupManifest {
+        val files = input.listFiles() ?: throw BackupFailure("暂存输入缺失")
+        requireBackup(input.canonicalFile == File(folder.canonicalFile, "input") &&
+            files.map { it.name }.toSet() == BackupFormat.entryNames && files.all(DatabaseFileLifecycle::regular))
+        val current = DatabaseFileLifecycle.inventory(files.toList())
+        requireBackup(current.toString() == metadata.getJSONArray("inputFiles").toString())
+        val manifest = BackupFormat.readManifest(File(input, "manifest.json"))
+        requireBackup(BackupFormat.sha(File(input, "data.json")) == manifest.dataSha256)
+        return manifest
+    }
+
+    /** Read only an independent copy, after acquiring the same lease as the Room helper. */
+    private fun proveDuplicate(main: File, expectedHash: String) {
+        val manifest = checkedInput()
+        val image = File.createTempFile("dfstage-proof-", ".db", context.cacheDir)
+        try {
+            main.inputStream().use { BackupFormat.copyBounded(it, image, Long.MAX_VALUE) }
+            requireBackup(BackupFormat.sha(image) == expectedHash)
+            SQLiteDatabase.openDatabase(image.path, null, SQLiteDatabase.OPEN_READONLY, DatabaseErrorHandler {}).use { db ->
+                db.rawQuery("PRAGMA integrity_check", null).use { requireBackup(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) }
+                db.rawQuery("PRAGMA foreign_key_check", null).use { requireBackup(!it.moveToFirst()) }
+                requireBackup(db.version == 5)
+                db.rawQuery("SELECT identity_hash FROM room_master_table WHERE id=42", null).use {
+                    requireBackup(it.moveToFirst() && it.getString(0) == "dfd0c6c3a1d63f61c9f1a6986793b0e1" && !it.moveToNext())
+                }
+                val actual = mutableSetOf<String>()
+                db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'", null).use {
+                    while (it.moveToNext()) actual.add(it.getString(0))
+                }
+                requireBackup(actual - setOf("android_metadata", "room_master_table", "room_table_modification_log", "sqlite_sequence") ==
+                    BackupSchema.tables.map { it.name }.toSet())
+                for (table in BackupSchema.tables) {
+                    db.rawQuery("SELECT count(*) FROM `${table.name}`", null).use {
+                        requireBackup(it.moveToFirst() && it.getLong(0) == manifest.counts.getValue(table.name))
+                    }
+                }
+                var activeTable: BackupTable? = null
+                var cursor: Cursor? = null
+                try {
+                    BackupFormat.readRows(File(input, "data.json"), manifest) { table, row ->
+                        if (table != activeTable) {
+                            cursor?.close()
+                            cursor = db.rawQuery(table.selectSql, null)
+                            activeTable = table
+                        }
+                        val current = checkNotNull(cursor)
+                        requireBackup(current.moveToNext() && table.read(current) == row)
+                    }
+                } finally { cursor?.close() }
+            }
+        } finally {
+            // This is a fresh proof image opened read-only. Any unexpected sidecars remain evidence.
+            if (DatabaseFileLifecycle.group(image) == listOf(image)) image.delete()
+        }
+    }
+
+    private fun cleanup(main: File, group: List<File>, discardInput: Boolean): Boolean {
+        if (phase !in setOf(StagePhase.READY, StagePhase.COMMITTED, StagePhase.CLEANUP_PENDING) ||
+            group != listOf(main) || !DatabaseFileLifecycle.regular(main) || DatabaseFileLifecycle.present(File(folder, "keep"))) return false
+        val files = DatabaseFileLifecycle.inventory(group)
+        val hash = files.getJSONObject(0).getString("sha256")
+        requireBackup(hash == metadata.getString("closedDatabaseSha256"))
+        proveDuplicate(main, hash)
+        requireBackup(DatabaseFileLifecycle.group(main) == group && BackupFormat.sha(main) == hash)
+        val audit = JSONObject(metadata.toString()).put("files", files)
+        DatabaseFileLifecycle.record(context, "cleanup", name, audit.put("state", "CLEANUP_PENDING"))
+        requireBackup(main.delete())
+        DatabaseFileLifecycle.record(context, "cleanup", name, audit.put("state", "DELETED"))
+        // A restarted process retains the alternative input. An explicit in-process close owns it.
+        if (discardInput) {
+            BackupFormat.entryNames.forEach { File(input, it).delete() }
+            input.delete()
+            record.delete()
+            folder.delete()
+        }
+        return true
+    }
+
+    companion object {
+        private val ids = Regex("[0-9a-f]{32}")
+        private val databaseNames = Regex("dfbackup-stage-([0-9a-f]{32})\\.db")
+        private fun root(context: Context) = File(DatabaseFileLifecycle.root(context), "stages")
+
+        fun create(context: Context, source: String?, token: String, archiveSha256: String): StageFileLifecycle {
+            requireBackup(token.matches(ids))
+            val folder = File(root(context), token)
+            requireBackup(folder.mkdirs())
+            val metadata = JSONObject().put("format", 1).put("type", "STAGING").put("operationId", token)
+                .put("createdAt", System.currentTimeMillis()).put("source", source ?: JSONObject.NULL)
+                .put("database", "dfbackup-stage-$token.db").put("archiveSha256", archiveSha256)
+            return StageFileLifecycle(context, folder, metadata).also { it.transition(StagePhase.CREATED) }
+        }
+
+        private fun records(context: Context): List<JSONObject> =
+            root(context).listFiles().orEmpty().filter { it.name.matches(ids) }.map {
+                DatabaseFileLifecycle.read(File(it, "state.json"))
+            }
+
+        fun hasUncertainCommit(context: Context): Boolean = try {
+            records(context).any { it.getString("state") == StagePhase.COMMITTING.name }
+        } catch (_: Exception) { true }
+
+        /** Null means the ownership records cannot be read. Keep all existing snapshots then. */
+        fun protectedSnapshots(context: Context): Set<String>? = try {
+            buildSet {
+                for (record in records(context)) {
+                    if (record.getString("state") == StagePhase.COMMITTING.name) {
+                        record.optString("preRestoreSnapshot").takeIf { it.isNotEmpty() }?.let { add(it) }
+                    }
+                    record.optJSONArray("uncertainSnapshots")?.let { snapshots ->
+                        for (index in 0 until snapshots.length()) add(snapshots.getString(index))
+                    }
+                }
+            }
+        } catch (_: Exception) { null }
+
+        fun scan(context: Context, activeName: String, allowRemoval: Boolean,
+            discard: Set<String> = emptySet(), only: Set<String>? = null) {
+            val names = context.databaseList().map { it.removeSuffix("-wal").removeSuffix("-shm").removeSuffix("-journal") }.toSet()
+            val known = root(context).listFiles().orEmpty().filter { it.name.matches(ids) }.map { "dfbackup-stage-${it.name}.db" }
+            for (name in (only ?: (names + known)).sorted()) {
+                val token = databaseNames.matchEntire(name)?.groupValues?.get(1) ?: continue
+                val lease = try { DatabaseLease.acquire(context, name) } catch (_: Exception) { continue }
+                lease.use {
+                    try { inspect(context, activeName, name, token, allowRemoval, name in discard) } catch (_: Exception) { }
+                }
+            }
+        }
+
+        private fun inspect(context: Context, activeName: String, name: String, token: String, allowRemoval: Boolean, discard: Boolean) {
+            val folder = File(root(context), token)
+            val main = context.getDatabasePath(name)
+            val group = DatabaseFileLifecycle.group(main)
+            val metadata = try {
+                requireBackup(folder.canonicalFile == File(folder.parentFile!!.canonicalFile, token))
+                DatabaseFileLifecycle.read(File(folder, "state.json")).also {
+                    requireBackup(it.getInt("format") == 1 && it.getString("type") == "STAGING" &&
+                        it.getString("operationId") == token && it.getString("database") == name)
+                }
+            } catch (_: Exception) { null }
+            val receipt = File(DatabaseFileLifecycle.root(context), "cleanup/$name.json")
+            if (group.isEmpty() && try { DatabaseFileLifecycle.read(receipt).getString("state") == "DELETED" } catch (_: Exception) { false }) return
+            val stage = metadata?.let { StageFileLifecycle(context, folder, it) }
+            val reason = when {
+                stage == null -> "UNKNOWN_OWNER"
+                metadata.optString("source") != activeName -> "DIFFERENT_OR_UNKNOWN_SOURCE"
+                group.isEmpty() -> "NO_DATABASE_CREATED_OR_REMOVAL_INTERRUPTED"
+                group != listOf(main) -> "RELATED_FILES_PRESENT"
+                !allowRemoval -> "ACTIVE_DATABASE_OR_COMMIT_UNCONFIRMED"
+                else -> try {
+                    if (stage.cleanup(main, group, discard)) return
+                    "UNFINISHED_OR_PINNED"
+                } catch (_: Exception) { "DUPLICATE_OR_REMOVAL_NOT_CONFIRMED" }
+            }
+            val entry = JSONObject().put("type", "STAGING").put("operationId", token).put("state", "QUARANTINED")
+                .put("reason", reason).put("observedPhase", metadata?.optString("state") ?: "UNKNOWN")
+                .put("files", DatabaseFileLifecycle.inventory(group))
+            DatabaseFileLifecycle.record(context, "quarantine", name, entry)
+        }
+    }
+}
