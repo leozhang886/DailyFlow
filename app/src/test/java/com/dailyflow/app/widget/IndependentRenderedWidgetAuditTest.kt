@@ -26,6 +26,7 @@ import org.robolectric.annotation.*
 /** Clicks the actual production RemoteViews controls through its private receiver, not a fake enum. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[28])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 @OptIn(ExperimentalGlanceRemoteViewsApi::class,ExperimentalCoroutinesApi::class)

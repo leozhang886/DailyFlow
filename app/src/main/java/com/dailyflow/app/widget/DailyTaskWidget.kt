@@ -19,8 +19,7 @@ import androidx.glance.semantics.semantics
 import androidx.glance.color.ColorProvider
 import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.R
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.*
+import com.dailyflow.app.domain.TaskOccurrence
 import java.time.LocalDate
 
 private val ink = ColorProvider(day = Color(0xFF172033), night = Color(0xFFF1F5F9))
@@ -44,15 +43,42 @@ class DailyTaskWidget : GlanceAppWidget(errorUiLayout = R.layout.widget_error) {
 @Composable
 internal fun DailyWidgetContent(state: WidgetSnapshot) {
     val context = LocalContext.current
-    val compact = LocalSize.current.width.value < 240
-    val shortDate = compact || LocalSize.current.height.value < 260
-    val layout = widgetLayoutPolicy(LocalSize.current.width.value,LocalSize.current.height.value,context.resources.configuration.fontScale)
-    val widgetId = runCatching { GlanceAppWidgetManager(context).getAppWidgetId(LocalGlanceId.current) }.getOrDefault(0)
-    val showMetadata = !compact && LocalSize.current.height.value >= 360 && context.resources.configuration.fontScale < 1.6f
-    val limit = layout.visibleRows
+    val size = LocalSize.current
     val scale = context.resources.configuration.fontScale
-    // Bound status copy by the same budget that reserves the footer. At small sizes
-    // the summary carries the status, rather than clipping a second copy of it.
+    val compact = size.width.value < 240
+    val shortDate = compact || size.height.value < 260
+    val layout = widgetLayoutPolicy(size.width.value, size.height.value, scale)
+    val widgetId = runCatching { GlanceAppWidgetManager(context).getAppWidgetId(LocalGlanceId.current) }.getOrDefault(0)
+    val showMetadata = !compact && size.height.value >= 360 && scale < 1.6f
+    val measure = WidgetTextLayout(context)
+    val widthPx = measure.px(size.width.value) - 2 * measure.px(12f)
+    val heightPx = measure.px(size.height.value) - 2 * measure.px(12f)
+    val headerWidth = widthPx - measure.px(48f)
+    val date = when {
+        shortDate && scale >= 2.5f -> "${state.date.dayOfMonth}日"
+        shortDate -> "%02d/%02d".format(java.util.Locale.ROOT, state.date.monthValue, state.date.dayOfMonth)
+        else -> state.date.toString()
+    }
+    val dateLines = if (shortDate) 1 else 2
+    val dateHeight = measure.measure(date, layout.dateFontSize, headerWidth, dateLines, bold = true).heightPx
+    val brandHeight = if (layout.showBrand) measure.measure("DailyFlow", 12f, headerWidth, 1).heightPx else 0
+    val headerHeight = maxOf(measure.px(48f), brandHeight + dateHeight)
+    val attention = state.attention != null || state.error
+    val healthy = !state.loading && !attention
+    val compactCompletion = state.allCompleted && scale > 1f
+    val footerHeight = measure.px(layout.footerHeight)
+    val shortOpen = if (scale >= 2.5f) "打开全部" else "打开 App"
+    fun footer(text: String) = measure.measure(text, 12f, widthPx, 2)
+    fun fitsFooter(text: WidgetMeasuredText) = text.complete && text.heightPx <= footerHeight
+    val statusFooter = when {
+        attention && scale < 2.5f -> footer("打开 App 处理").takeIf(::fitsFooter)
+        state.allCompleted && !compactCompletion -> footer("今日任务已完成 · 打开 App").takeIf(::fitsFooter)
+        else -> null
+    }
+    val safeFooter = listOf(shortOpen, "打开全部", "打开")
+        .asSequence().map(::footer).firstOrNull(::fitsFooter) ?: footer("打开")
+    val reservedFooter = measure.heightDp(maxOf(footerHeight, safeFooter.heightPx))
+    val baseSpace = heightPx - measure.px(reservedFooter) - measure.px(4f)
     val statusMessage = when {
         state.loading -> "正在加载今日任务…"
         state.attention != null -> state.attention.message
@@ -60,61 +86,149 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
         state.tasks.isEmpty() -> "今天暂无任务，点此打开 App 添加"
         else -> null
     }
-    val statusLines = statusMessage?.let {
-        // Leave one extra line for punctuation/word wrapping rather than ellipsizing status.
-        kotlin.math.ceil(it.length * 14f * scale / (LocalSize.current.width.value - 24f).coerceAtLeast(1f)).toInt().coerceAtLeast(1) + 1
-    } ?: 0
-    val showStatusBody = statusMessage != null && statusLines * (14f * scale * 1.4f + 2f) <= layout.bodyHeight
-    val compactCompletion = state.allCompleted && scale > 1f
+    val shortStatus = when {
+        state.loading -> "加载中…"
+        state.attention == WidgetAttention.RESTORE_PENDING -> "待同步"
+        attention -> "需处理"
+        else -> "暂无任务"
+    }
+    val progressHeight = measure.px(2f) + measure.px(4f)
+    val normalSummary = when {
+        state.loading -> measure.measure(shortStatus, 13f, widthPx, 1)
+        attention -> measure.measure("计数暂不可用", 13f, widthPx, 1)
+        compactCompletion || (state.allCompleted && statusFooter == null) -> measure.measure("全部完成", 13f, widthPx, 1)
+        else -> taskCountLabel(state.completedCount, state.tasks.size, layout.showBrand, compact && scale >= 2f, measure, widthPx)
+    }
+    val statusBody = statusMessage?.let { measure.measure(it, 14f, widthPx, 8) }
+        ?.takeIf { it.complete && it.heightPx <= baseSpace - headerHeight - normalSummary.heightPx - if (healthy) progressHeight else 0 }
+    val summary = if (statusMessage != null && (statusBody == null || !normalSummary.complete)) {
+        measure.measure(shortStatus, 13f, widthPx, 1)
+    } else {
+        normalSummary
+    }
+    // A wrapped count can use the header's space at the smallest pressure sizes.
+    val showHeader = headerHeight + summary.heightPx <= baseSpace
+    val afterSummary = baseSpace - summary.heightPx - if (showHeader) headerHeight else 0
+    val showProgress = healthy && progressHeight <= afterSummary
+    val rowSpace = afterSummary - if (showProgress) progressHeight else 0
+    val rows = if (statusMessage == null) {
+        measureTaskRows(state.tasks, layout, showMetadata, measure, headerWidth, rowSpace)
+    } else {
+        emptyList()
+    }
+    val hidden = state.tasks.size - rows.size
+    val footerLabel = statusFooter ?: when {
+        scale >= 2.5f || attention || state.allCompleted || hidden <= 0 -> safeFooter
+        !layout.showBrand && scale > 1f -> footer("打开全部").takeIf(::fitsFooter) ?: safeFooter
+        else -> {
+            val label = if (layout.showBrand) "还有 $hidden 项 · 打开全部" else "打开全部 · ${state.tasks.size} 项"
+            footer(label).takeIf(::fitsFooter) ?: footer("打开全部").takeIf(::fitsFooter) ?: safeFooter
+        }
+    }
     Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface).padding(12.dp)) {
-        Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (showHeader) Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(GlanceModifier.defaultWeight().clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))) {
                 if(layout.showBrand)Text("DailyFlow", style = TextStyle(color = accent, fontSize = 12.sp))
-                Text(if(shortDate && context.resources.configuration.fontScale>=2.5f)"${state.date.dayOfMonth}日" else if(shortDate)"%02d/%02d".format(java.util.Locale.ROOT,state.date.monthValue,state.date.dayOfMonth) else state.date.toString(), maxLines = if(shortDate)1 else 2, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
+                Text(date, maxLines = dateLines, style = TextStyle(color = ink, fontSize = layout.dateFontSize.sp, fontWeight = FontWeight.Bold))
             }
             Box(GlanceModifier.size(48.dp).clickable(actionRunCallback<RefreshWidgetAction>()), contentAlignment = Alignment.Center) {
                 Image(provider=ImageProvider(R.drawable.ic_widget_refresh),contentDescription="刷新今日任务",modifier=GlanceModifier.size(24.dp),colorFilter=ColorFilter.tint(accent))
             }
         }
-        Text(when { state.loading -> "加载中…"; !showStatusBody && (state.error || state.attention!=null) -> if(state.attention==WidgetAttention.RESTORE_PENDING)"待同步" else "需处理"; state.error || state.attention != null -> "计数暂不可用"; !showStatusBody && state.tasks.isEmpty() -> "暂无任务"; compactCompletion -> "全部完成"; compact && context.resources.configuration.fontScale >= 2 -> "${state.completedCount} / ${state.tasks.size}"; else -> if(!layout.showBrand)"完成 "+state.completedCount+" / "+state.tasks.size else "已完成 "+state.completedCount+" / "+state.tasks.size }, maxLines = 1, style = TextStyle(color = muted, fontSize = 13.sp))
-        if (!state.loading && !state.error && state.attention == null) {
+        Text(summary.text, maxLines = summary.lines, style = TextStyle(color = muted, fontSize = 13.sp))
+        if (showProgress) {
             Spacer(GlanceModifier.height(2.dp))
             LinearProgressIndicator(progress = state.progress, modifier = GlanceModifier.fillMaxWidth().height(4.dp), color = accent, backgroundColor = muted)
         }
         Spacer(GlanceModifier.height(4.dp))
         Column(GlanceModifier.fillMaxWidth().defaultWeight()) {
-            when {
-            statusMessage != null -> if(showStatusBody) Text(statusMessage, maxLines = statusLines,
+            if (statusBody != null) {
+                Text(statusBody.text, maxLines = statusBody.lines,
                 modifier = GlanceModifier.fillMaxWidth().clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),
-                style = TextStyle(color = if(state.error || state.attention != null) ink else muted, fontSize = 14.sp))
-            else -> Column(GlanceModifier.fillMaxWidth()) { state.tasks.take(limit).forEach { task ->
-                Row(GlanceModifier.fillMaxWidth().height(layout.rowHeight.dp), verticalAlignment = Alignment.CenterVertically) {
+                style = TextStyle(color = if(attention) ink else muted, fontSize = 14.sp))
+            } else if (rows.isNotEmpty()) {
+                Column(GlanceModifier.fillMaxWidth()) { rows.forEach { row ->
+                val task = row.task
+                Row(GlanceModifier.fillMaxWidth().height(row.heightDp.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(GlanceModifier.size(48.dp).clickable(actionSendBroadcast(WidgetClickIntents.intent(context, widgetId, task)))
                         .semantics { contentDescription = (if (task.completed) "撤销完成：" else "完成：")+task.title },
                         contentAlignment = Alignment.Center) {
                         Image(provider=ImageProvider(if(task.completed)R.drawable.ic_widget_done else R.drawable.ic_widget_empty),contentDescription=null,modifier=GlanceModifier.size(26.dp),colorFilter=ColorFilter.tint(accent))
                     }
-                    Column(GlanceModifier.defaultWeight().fillMaxHeight().clickable(actionStartActivity(WidgetNavigation.detailIntent(context, task.taskId, task.date))).padding(vertical = 5.dp)) {
-                        Text((if (task.completed) "已完成 · " else "")+task.title, maxLines = if(showMetadata)1 else layout.titleLines,
+                    Column(GlanceModifier.defaultWeight().fillMaxHeight().clickable(actionStartActivity(WidgetNavigation.detailIntent(context, task.taskId, task.date))).padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(row.title, maxLines = row.lines,
                             style = TextStyle(color = if (task.completed) muted else ink, fontSize = 14.sp))
-                        if(showMetadata) widgetTaskMetadata(task).takeIf { it.isNotEmpty() }?.let { Text(it, maxLines = 1, style = TextStyle(color = muted, fontSize = 11.sp)) }
+                        if(row.metadata.isNotEmpty()) Text(row.metadata, maxLines = 1, style = TextStyle(color = muted, fontSize = 11.sp))
                     }
                 }
             } }
             }
         }
-        Box(GlanceModifier.fillMaxWidth().height(layout.footerHeight.dp).clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),contentAlignment=Alignment.CenterStart) {
-            Text(when {
-                context.resources.configuration.fontScale>=2.5f -> "打开全部"
-                state.attention != null || state.error -> "打开 App 处理"
-                compactCompletion -> "打开 App"
-                state.allCompleted -> "今日任务已完成 · 打开 App"
-                state.tasks.size <= limit -> "打开 App"
-                !layout.showBrand && scale>1f -> "打开全部"
-                !layout.showBrand -> "打开全部 · "+state.tasks.size+" 项"
-                else -> "还有 "+(state.tasks.size-limit)+" 项 · 打开全部"
-            }, style=TextStyle(color=accent,fontSize=12.sp),maxLines=2)
+        Text(
+            footerLabel.text,
+            modifier = GlanceModifier.fillMaxWidth().height(reservedFooter.dp)
+                .clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))
+                .semantics { contentDescription = if (attention) "打开 App 处理" else footerLabel.text },
+            style = TextStyle(color = accent, fontSize = 12.sp),
+            maxLines = footerLabel.lines,
+        )
+    }
+}
+
+private fun taskCountLabel(
+    completed: Int,
+    total: Int,
+    showBrand: Boolean,
+    compact: Boolean,
+    measure: WidgetTextLayout,
+    widthPx: Int,
+): WidgetMeasuredText {
+    val ratio = "$completed / $total"
+    val preferred = if (compact) ratio else if (showBrand) "已完成 $ratio" else "完成 $ratio"
+    for (label in listOf(preferred, ratio, "$completed/$total").distinct()) {
+        val measured = measure.measure(label, 13f, widthPx, 1)
+        if (measured.complete) return measured
+    }
+    val wrapped = measure.measure("$completed/\n$total", 13f, widthPx, 2)
+    if (wrapped.complete) return wrapped
+    return measure.measure("$completed/$total", 13f, widthPx, 4)
+}
+
+private data class WidgetTaskRow(
+    val task: TaskOccurrence,
+    val title: String,
+    val lines: Int,
+    val metadata: String,
+    val heightDp: Float,
+)
+
+private fun measureTaskRows(
+    tasks: List<TaskOccurrence>,
+    policy: WidgetLayoutPolicy,
+    showMetadata: Boolean,
+    measure: WidgetTextLayout,
+    widthPx: Int,
+    spacePx: Int,
+): List<WidgetTaskRow> = buildList {
+    var remaining = spacePx
+    for (task in tasks.take(policy.visibleRows)) {
+        if (remaining < measure.px(48f)) break
+        val title = (if (task.completed) "已完成 · " else "") + task.title
+        val metadata = if (showMetadata) widgetTaskMetadata(task) else ""
+        val metaHeight = if (metadata.isEmpty()) 0 else measure.measure(metadata, 11f, widthPx, 1).heightPx
+        var lines = if (showMetadata) 1 else policy.titleLines
+        fun rowHeight(lines: Int): Float {
+            val height = measure.measure(title, 14f, widthPx, lines).heightPx + metaHeight + 2 * measure.px(2f)
+            return maxOf(48f, measure.heightDp(height))
         }
+        var height = rowHeight(lines)
+        if (isEmpty() && measure.px(height) > remaining && lines > 1) {
+            lines = 1
+            height = rowHeight(lines)
+        }
+        if (measure.px(height) > remaining) break
+        add(WidgetTaskRow(task, title, lines, metadata, height))
+        remaining -= measure.px(height)
     }
 }
 
