@@ -7,6 +7,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import com.dailyflow.app.*
 import com.dailyflow.app.backup.*
 import com.dailyflow.app.data.*
@@ -33,7 +34,8 @@ import org.robolectric.annotation.*
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class Fix2StateRecoveryTest {
- @get:Rule val compose=createAndroidComposeRule<MainActivity>()
+ @get:Rule(order=0) val resources=ActivityDatabaseCleanup()
+ @get:Rule(order=1) val compose=createAndroidComposeRule<MainActivity>()
  @get:Rule val testName=org.junit.rules.TestName()
  private val app get()=compose.activity.application as DailyFlowApplication
  private lateinit var db:DailyFlowDatabase;private lateinit var manager:BackupManager;private lateinit var engine:ReminderEngine;private lateinit var sync:RestoreSynchronizer;private lateinit var model:BackupViewModel
@@ -60,7 +62,7 @@ class Fix2StateRecoveryTest {
   engine=ReminderEngine(db,scheduler,notifier,clock,{ZoneOffset.UTC},recoverRestore=sync::ready)
   manager=BackupManager(app,{db},{engine},{sync},clock=clock,availableBytes={Long.MAX_VALUE},fault={if(it==failAt)throw IOException("synthetic private restore failure")})
  }
- @Before fun setup(){runBlocking{
+ @Before fun setup(){compose.runOnUiThread{resources.track(compose.activity)};runBlocking{
   db=DailyFlowDatabase.open(app,"fix2-page.db");db.taskDao().insertTask(TaskEntity("a","synthetic original task","sensitive fixture note",day,createdAt=1,updatedAt=1));db.reminderDao().saveRule(ReminderRuleEntity("a",true,600,0));wire();engine.reconcile();calls.set(0)
  }}
  private fun render(){compose.runOnUiThread{
@@ -82,7 +84,17 @@ class Fix2StateRecoveryTest {
   File(root,"state.json").writeText(JSONObject().put("test",testName.methodName).put("uiStatus",s?.syncOutcome?.status?.name?:JSONObject.NULL).put("busy",s?.busy?:false).put("restorePending",s?.restoreSyncPending?:false).put("recoveryRequired",s?.syncRecoveryRequired?:false).put("error",s?.error?:JSONObject.NULL).put("message",s?.message?:JSONObject.NULL).put("schedulerCalls",calls.get()).put("maximumConcurrentScheduler",maximum.get()).put("widgetTokens",jobs.size).toString(),Charsets.UTF_8)
   File(root,"semantics.txt").writeText(compose.onRoot(useUnmergedTree=true).printToString(),Charsets.UTF_8)
  }
- @After fun close(){release.countDown();record();compose.runOnUiThread{store.clear()};work.cancel();runBlocking{manager.discardPreview()};try{db.close()}catch(_:BackupFailure){/* Known blocked synthetic connection is retained until this test JVM exits. */}}
+ @After fun close(){
+  release.countDown();record()
+  val modelJob=if(::model.isInitialized) model.viewModelScope.coroutineContext[Job] else null
+  compose.runOnUiThread{store.clear()};work.cancel()
+  compose.waitUntil(10_000){
+   org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+   modelJob?.isCompleted!=false && work.coroutineContext[Job]?.isCompleted!=false
+  }
+  runBlocking{manager.discardPreview()}
+  try{db.close()}catch(_:BackupFailure){/* Known blocked synthetic connection is retained until this test JVM exits. */}
+ }
 
  @Test fun firstErrorPageReadsDurableFailureWithoutScheduling(){error();val before=calls.get();render();status(ReminderSyncStatus.FAILED);assertEquals(before,calls.get());compose.onNodeWithText("系统调度失败，请重试").assertExists();compose.onNodeWithTag("backupSyncRetry").assertIsEnabled()}
  @Test fun firstPendingPageExplainsCommittedDataWithoutReplayingRestore(){pending();val before=rows();val saved=snapshots();val scheduled=calls.get();render();status(ReminderSyncStatus.QUEUED);assertTrue(model.state.value.restoreSyncPending);assertEquals(before,rows());assertEquals(saved,snapshots());assertEquals(scheduled,calls.get());compose.onNodeWithText("继续系统同步").assertExists()}

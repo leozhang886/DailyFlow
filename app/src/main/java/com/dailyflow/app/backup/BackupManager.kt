@@ -77,7 +77,12 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         requireBackup(folder.parentFile?.canonicalFile == work.canonicalFile && folder.name.matches(Regex("read-[0-9a-f]{32}")))
         BackupFormat.entryNames.forEach { File(folder, it).delete() }; folder.delete()
     }
-    suspend fun discardPreview() = operation { prepared?.let { closeStage(it); if (it.archive.parentFile?.canonicalFile == work.canonicalFile && it.archive.name.startsWith("input-")) it.archive.delete() }; prepared = null }
+    private fun clearPrepared() {
+        val previous = prepared ?: return
+        prepared = null
+        closeStage(previous)
+    }
+    suspend fun discardPreview() = operation { clearPrepared() }
     suspend fun liveCounts(): Map<String, Long> = operation { engine().exclusive { liveDatabase().withTransaction {
         val sql = liveDatabase().openHelper.readableDatabase; BackupSchema.checkDatabase(sql)
         BackupSchema.tables.associate { table -> table.name to sql.query("SELECT count(*) FROM `${table.name}`").use { it.moveToFirst(); it.getLong(0) } }
@@ -124,17 +129,19 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         else DamageRescue.queue(context, p.archive, p.preview, replaceFailed)
     }
     suspend fun preview(uri: Uri, progress: (BackupProgress) -> Unit = {}): ImportPreview = operation {
+        clearPrepared()
         progress(BackupProgress("正在读取并校验备份")); val coroutine = currentCoroutineContext(); val check = { coroutine.ensureActive() }; space()
         val archive = File(work, "input-${id()}.dfbackup")
         documents.read(uri).use { BackupFormat.copyBounded(it, archive, checkCancel = check) }
-        val next = staged(archive, check, progress); prepared?.let(::closeStage); prepared = next
+        val next = staged(archive, check, progress); prepared = next
         progress(BackupProgress("校验完成，等待选择导入方式", next.preview.manifest.total)); next.preview
     }
     suspend fun previewInternal(file: File, progress: (BackupProgress) -> Unit = {}): ImportPreview = operation {
+        clearPrepared()
         requireBackup(file.parentFile?.canonicalFile == directory.canonicalFile && file.name.endsWith(".dfbackup") && file.isFile)
         val coroutine = currentCoroutineContext(); progress(BackupProgress("正在校验恢复前快照")); val archive = File(work, "input-${id()}.dfbackup")
         file.inputStream().use { BackupFormat.copyBounded(it, archive, checkCancel = { coroutine.ensureActive() }) }
-        val next = staged(archive, { coroutine.ensureActive() }, progress); prepared?.let(::closeStage); prepared = next; next.preview
+        val next = staged(archive, { coroutine.ensureActive() }, progress); prepared = next; next.preview
     }
     private suspend fun createSnapshot(db: DailyFlowDatabase, destination: File, check: () -> Unit, progress: (BackupProgress) -> Unit): BackupManifest {
         space(); val data = File(work, "data-${id()}.json"); fault("snapshot-start")

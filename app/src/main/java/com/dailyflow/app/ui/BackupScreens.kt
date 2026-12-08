@@ -74,8 +74,14 @@ class BackupViewModel(private val manager:BackupManager):ViewModel() {
             }}
         }
     }
-    fun preview(uri:Uri){if(mutable.value.busy)return;mutable.update{it.copy(preview=null,currentCounts=null,unreadable=false)};launch { val p=manager.preview(uri,::progress); val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="文件完整性与数据关联校验通过，请选择操作方式")}}}
-    fun previewInternal(file:File)=launch {val p=manager.previewInternal(file,::progress);val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="内部快照校验通过")}}
+    private fun preparePreview(message: String, prepare: suspend () -> ImportPreview) = launch {
+        mutable.update { it.copy(preview=null,currentCounts=null,unreadable=false) }
+        val preview = prepare()
+        val counts = try { manager.liveCounts() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        mutable.update { it.copy(preview=preview,currentCounts=counts,unreadable=counts==null,message=message) }
+    }
+    fun preview(uri:Uri) = preparePreview("文件完整性与数据关联校验通过，请选择操作方式") { manager.preview(uri,::progress) }
+    fun previewInternal(file:File) = preparePreview("内部快照校验通过") { manager.previewInternal(file,::progress) }
     fun export(uri:Uri)=launch {val receipt=manager.export(uri,::progress);mutable.update{it.copy(receipt=receipt,message="备份已写入，目标文件读回校验通过")}}
     fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据合并已提交。")}} }
     fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据库已恢复，恢复前快照已验证保留。")}}}
@@ -112,11 +118,12 @@ internal fun BackupSettingsHost(app:DailyFlowApplication?,content: @Composable (
 fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,rescueMode:Boolean=false){
     val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->uri?.let(model::export)}
     val pick=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->uri?.let(model::preview)}
-    var confirm by rememberSaveable{mutableIntStateOf(0)};var rescue by rememberSaveable{mutableStateOf(false)}
+    val previewToken = state.preview?.token
+    var confirm by rememberSaveable(previewToken){mutableIntStateOf(0)};var rescue by rememberSaveable(previewToken){mutableStateOf(false)}
     PageFrame{Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         TextButton(onClick=onBack,enabled=!state.busy){Text("返回")};Text("数据备份与恢复",style=MaterialTheme.typography.headlineSmall)
         NoticeCard("备份文件包含任务、备注和历史，未加密。请选择可信的保存位置，不要随意分享；应用不会自动上传。")
-        Button(onClick={export.launch("DailyFlow-0.7.0-${LocalDate.now()}.dfbackup")},enabled=!state.busy&&!state.rescueRequested&&!rescueMode&&!state.restoreSyncPending&&!state.syncRecoveryRequired,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupExport")){Text("立即备份")}
+        Button(onClick={export.launch("DailyFlow-${LocalDate.now()}.dfbackup")},enabled=!state.busy&&!state.rescueRequested&&!rescueMode&&!state.restoreSyncPending&&!state.syncRecoveryRequired,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupExport")){Text("立即备份")}
         OutlinedButton(onClick={pick.launch(arrayOf("application/octet-stream","application/zip","application/vnd.dailyflow.backup"))},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupPick")){Text("从文件导入")}
         if(state.busy){LinearProgressIndicator(Modifier.fillMaxWidth());Text(state.phase,modifier=Modifier.testTag("backupProgress"));if(state.records>0)Text("已处理 ${state.records} 条记录");if(state.cancellable)TextButton(onClick=model::cancel){Text("取消操作")}}
         state.error?.let{NoticeCard(it,error=true)};state.message?.let{NoticeCard(it,error=(state.syncOutcome?.failed ?: 0)>0)}

@@ -1,5 +1,7 @@
 package com.dailyflow.app.backup
 
+import com.dailyflow.app.BuildConfig
+
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.JsonWriter
@@ -64,7 +66,7 @@ object BackupFormat {
         } }
         requireBackup(data.length() <= MAX_DATA, "备份内容超过安全大小上限"); counts
     }
-    fun pack(data: File, target: File, counts: Map<String, Long>, createdAt: Instant = Instant.now(), appVersion: String = "0.7.0-backup-restore", versionCode: Long = 8): BackupManifest {
+    fun pack(data: File, target: File, counts: Map<String, Long>, createdAt: Instant = Instant.now(), appVersion: String = BuildConfig.VERSION_NAME, versionCode: Long = BuildConfig.VERSION_CODE.toLong()): BackupManifest {
         requireBackup(data.length() <= MAX_DATA); requireBackup(counts.keys == BackupSchema.tables.map { it.name }.toSet())
         val m = BackupManifest(appVersion, versionCode, createdAt.toString(), counts, sha(data)); val manifest = manifestBytes(m)
         val manifestHash = ByteArrayInputStream(manifest).use(::digest)
