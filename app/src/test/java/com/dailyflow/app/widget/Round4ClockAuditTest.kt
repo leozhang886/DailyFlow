@@ -6,7 +6,6 @@ import android.appwidget.AppWidgetProviderInfo
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Looper
-import androidx.work.WorkManager
 import java.io.File
 import java.time.Clock
 import java.time.Instant
@@ -62,10 +61,8 @@ class Round4ClockAuditTest : Round3PressureAudit() {
         val receiver = ComponentName(app, WidgetClockReceiver::class.java)
         val manager = shadowOf(AppWidgetManager.getInstance(app))
         val alarms = shadowOf(app.getSystemService(AlarmManager::class.java))
-        val work = runCatching { WorkManager.getInstance(app) }.getOrElse {
-            WorkManager.initialize(app, androidx.work.Configuration.Builder().build())
-            WorkManager.getInstance(app)
-        }
+        val fixture = ClockWorkFixture(app)
+        val work = fixture.work
         val info = AppWidgetProviderInfo().apply {
             provider = ComponentName(app, DailyTaskWidgetReceiver::class.java)
             initialLayout = com.dailyflow.app.R.layout.widget_loading
@@ -129,7 +126,13 @@ class Round4ClockAuditTest : Round3PressureAudit() {
             assertEquals(newId, frame.tasks.single().taskId)
             assertEquals(setOf(1), workCounts.values.toSet())
         } finally {
-            TimeZone.setDefault(defaultZone)
+            try { fixture.close() } finally { TimeZone.setDefault(defaultZone) }
         }
     }
+
+    @Config(sdk = [28])
+    @Test fun sdk28DeclaredReceiverCompatibility() {
+        declaredReceiverRearmsRealPendingIntentAndRebuildsWorkAfterClockChanges()
+    }
+
 }
