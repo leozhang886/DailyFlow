@@ -31,7 +31,9 @@ import org.robolectric.annotation.*
 @LooperMode(LooperMode.Mode.PAUSED)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AdaptiveUiTest{
-    @get:Rule val compose=createAndroidComposeRule<MainActivity>()
+    @get:Rule(order=0) val resources=ActivityDatabaseCleanup()
+    @get:Rule(order=1) val compose=createAndroidComposeRule<MainActivity>()
+    @Before fun trackActivity()=compose.runOnUiThread{resources.track(compose.activity)}
     private val app get()=compose.activity.application as DailyFlowApplication
     private val model get()=ViewModelProvider(compose.activity)[DailyViewModel::class.java]
     private val planner get()=ViewModelProvider(compose.activity)[PlanningViewModel::class.java]

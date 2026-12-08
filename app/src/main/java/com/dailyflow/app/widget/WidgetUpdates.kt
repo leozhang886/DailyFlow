@@ -13,18 +13,27 @@ object WidgetUpdates {
     const val REFRESH_WORK = "dailyflow-widget-refresh"
     const val PERIODIC_WORK = "dailyflow-widget-periodic"
     const val MIDNIGHT = "com.dailyflow.app.WIDGET_MIDNIGHT"
+    const val RESTORE_TOKEN = "dailyflow.restore.token"
+    fun requestRestore(context:Context,token:String) {
+        require(token.matches(Regex("[0-9a-f]{32}\\.[0-9a-f]{64}")))
+        WorkManager.getInstance(context).enqueueUniqueWork("dailyflow-restore-widget-${token.substringBefore('.')}",ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<WidgetRefreshWorker>().setInputData(workDataOf(RESTORE_TOKEN to token)).build())
+    }
     fun hasWidgets(context: Context): Boolean = AppWidgetManager.getInstance(context)
         .getAppWidgetIds(ComponentName(context, DailyTaskWidgetReceiver::class.java)).isNotEmpty()
     fun request(context: Context) {
+        (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         if (!hasWidgets(context)) return
-        WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, ExistingWorkPolicy.APPEND_OR_REPLACE,
+        WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build())
     }
     fun schedule(context: Context) {
         if (!hasWidgets(context)) return
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC_WORK, ExistingPeriodicWorkPolicy.KEEP,
-            PeriodicWorkRequestBuilder<WidgetRefreshWorker>(15, TimeUnit.MINUTES).build())
-        scheduleBoundary(context); request(context)
+        (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
+        scheduleBoundary(context)
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC_WORK, ExistingPeriodicWorkPolicy.UPDATE,
+            PeriodicWorkRequestBuilder<WidgetRefreshWorker>(1, TimeUnit.HOURS).build())
+        request(context)
     }
     fun placedIds(context: Context): List<androidx.glance.GlanceId> {
         val glance = GlanceAppWidgetManager(context)
@@ -32,6 +41,7 @@ object WidgetUpdates {
             .map { glance.getGlanceIdBy(it) }
     }
     suspend fun refreshAll(context: Context, update: suspend (androidx.glance.GlanceId) -> Unit = { DailyTaskWidget().update(context, it) }) {
+        (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         // Resolve bound receiver IDs directly; do not depend on Glance's provider-name cache.
         val ids = placedIds(context)
         refreshWidgetInstances(ids, update)
@@ -53,21 +63,42 @@ object WidgetUpdates {
 }
 class WidgetRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
-        WidgetUpdates.refreshAll(applicationContext); Result.success()
+        val app = applicationContext as com.dailyflow.app.DailyFlowApplication
+        check(!com.dailyflow.app.backup.ActiveDatabase.rescuePending(app) && !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(app))
+        // Force the preserving helper's actual read preflight before acknowledging any restore.
+        app.database.reminderDao().alarm()
+        WidgetUpdates.refreshAll(applicationContext)
+        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->
+            require(token.matches(Regex("[0-9a-f]{32}\\.[0-9a-f]{64}")))
+            app.reminders.engine.reconcile {
+                val marker = app.database.reminderDao().alarm()
+                if(marker?.state == "RESTORE_PENDING" && marker.token == token) {
+                    check(app.reminders.restoreSync.journalVerified(marker))
+                    com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(app.filesDir,"backup-sync"),token,true)
+                    true
+                } else false // An obsolete widget worker is never permission to retry a newer error.
+            }
+        }
+        Result.success()
     } catch (e: CancellationException) { throw e }
-    catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
+    catch (_: Exception) {
+        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->runCatching{
+            val app=applicationContext as com.dailyflow.app.DailyFlowApplication
+            app.reminders.engine.exclusive {val current=app.database.reminderDao().alarm();if(current?.state=="RESTORE_PENDING"&&current.token==token){
+                com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(app.filesDir,"backup-sync"),token,false)
+                app.database.reminderDao().saveAlarm(current.copy(detail="桌面刷新失败，等待重试"))
+            }}
+        }}
+        if (runAttemptCount < 3) Result.retry() else Result.failure()
+    }
 }
 class WidgetClockReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in setOf(Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIME_CHANGED,
                 Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, WidgetUpdates.MIDNIGHT)) return
         if (!WidgetUpdates.hasWidgets(context)) return
-        val pending = goAsync()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try { WidgetUpdates.schedule(context); WidgetUpdates.refreshAll(context) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { android.util.Log.w("DailyFlowWidget", "Clock refresh deferred", e) }
-            finally { pending.finish() }
-        }
+        // Only enqueue work during the broadcast window; Room/Glance rendering belongs to the worker.
+        try { WidgetUpdates.schedule(context) }
+        catch (_: Exception) { android.util.Log.w("DailyFlowWidget", "Clock refresh deferred") }
     }
 }

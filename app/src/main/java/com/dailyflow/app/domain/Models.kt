@@ -55,6 +55,7 @@ data class TaskOccurrence(
     val createdAt: Long = 0,
     val reminder: ReminderSetting? = null,
     val reminderDeliveryStatus: String? = null,
+    val completedAt: Long? = null, val historyContentOrigin: String? = null,
 )
 
 /** UI write model. Time is display-only in 2C, not an alarm. */

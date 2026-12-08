@@ -7,13 +7,17 @@ import kotlinx.coroutines.flow.Flow
 const val DAILY_QUERY = """
 SELECT t.*, COALESCE(v.taskId,r.taskId) AS rule_taskId, COALESCE(v.frequency,r.frequency) AS rule_frequency,
        COALESCE(v.interval,r.interval) AS rule_interval, COALESCE(v.weekdayMask,r.weekdayMask) AS rule_weekdayMask,
+       COALESCE(v.monthDay,r.monthDay) AS rule_monthDay, COALESCE(v.monthOfYear,r.monthOfYear) AS rule_monthOfYear,
+       COALESCE(v.missingDayPolicy,r.missingDayPolicy) AS rule_missingDayPolicy, COALESCE(v.calendarRegion,r.calendarRegion) AS rule_calendarRegion,
        CASE WHEN v.taskId IS NULL THEN r.untilDate ELSE v.untilDate END AS rule_untilDate,
        COALESCE(v.effectiveFrom,t.startDate) AS ruleAnchor, s.completed AS dayCompleted,
        e.taskId AS exceptionId, e.titleOverride, e.noteOverride,
        e.scheduledMinuteOverride, e.timeOverridden, e.priorityOverride,
        COALESCE(ro.enabled,rr.enabled) AS reminderEnabled, COALESCE(ro.minute,rr.minute) AS reminderMinute,
-       COALESCE(ro.offsetDays,rr.offsetDays) AS reminderOffset, rd.status AS reminderDeliveryStatus
-FROM tasks t
+       COALESCE(ro.offsetDays,rr.offsetDays) AS reminderOffset, rd.status AS reminderDeliveryStatus,
+       cs.title AS completedTitle, cs.note AS completedNote, cs.scheduledMinute AS completedMinute,
+       cs.priority AS completedPriority, COALESCE(cs.completedAt,s.updatedAt) AS completedAt, cs.origin AS historyContentOrigin
+FROM tasks t LEFT JOIN completed_occurrence_snapshots cs ON cs.taskId=t.id AND cs.date=:date
 LEFT JOIN recurrence_rules r ON r.taskId = t.id
 LEFT JOIN recurrence_versions v ON v.taskId=t.id AND v.effectiveFrom=(SELECT MAX(v2.effectiveFrom) FROM recurrence_versions v2 WHERE v2.taskId=t.id AND v2.effectiveFrom<=:date)
 LEFT JOIN task_day_states s ON s.taskId=t.id AND s.date=:date
@@ -22,6 +26,7 @@ LEFT JOIN reminder_rules rr ON rr.taskId=t.id
 LEFT JOIN reminder_overrides ro ON ro.taskId=t.id AND ro.date=:date
 LEFT JOIN reminder_deliveries rd ON rd.taskId=t.id AND rd.date=:date
 WHERE t.startDate<=:date AND (t.startDate=:date OR r.taskId IS NOT NULL OR s.taskId IS NOT NULL OR e.taskId IS NOT NULL)
+  AND (t.stoppedFrom IS NULL OR :date<t.stoppedFrom OR s.completed=1)
   AND COALESCE(e.deleted,0)=0
 ORDER BY t.sortOrder,t.createdAt,t.id
 """
@@ -32,8 +37,8 @@ interface TaskDao {
     @Query("SELECT MAX(sortOrder) FROM tasks") suspend fun maximumSortOrder(): Long?
     @Query("UPDATE tasks SET sortOrder=:position WHERE id=:id AND sortOrder!=:position")
     suspend fun updateSortOrder(id: String, position: Long): Int
-    @Query("SELECT (SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM recurrence_rules)+(SELECT COUNT(*) FROM recurrence_versions)+(SELECT COUNT(*) FROM task_day_states)+(SELECT COUNT(*) FROM task_exceptions)+(SELECT COUNT(*) FROM reminder_rules)+(SELECT COUNT(*) FROM reminder_overrides)+(SELECT COUNT(*) FROM reminder_deliveries)") fun observePlanningSignal(): Flow<Int>
-    @Query("SELECT t.* FROM tasks t INNER JOIN recurrence_rules r ON r.taskId=t.id ORDER BY t.createdAt,t.id") suspend fun allSeries(): List<TaskEntity>
+    @Query("SELECT (SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM recurrence_rules)+(SELECT COUNT(*) FROM recurrence_versions)+(SELECT COUNT(*) FROM task_day_states)+(SELECT COUNT(*) FROM task_exceptions)+(SELECT COUNT(*) FROM reminder_rules)+(SELECT COUNT(*) FROM reminder_overrides)+(SELECT COUNT(*) FROM reminder_deliveries)+(SELECT COUNT(*) FROM completed_occurrence_snapshots)") fun observePlanningSignal(): Flow<Int>
+    @Query("SELECT t.* FROM tasks t INNER JOIN recurrence_rules r ON r.taskId=t.id WHERE t.stoppedFrom IS NULL ORDER BY t.createdAt,t.id") suspend fun allSeries(): List<TaskEntity>
     @Query("SELECT * FROM recurrence_versions WHERE taskId=:id AND effectiveFrom<=:date ORDER BY effectiveFrom DESC LIMIT 1") suspend fun version(id: String,date: LocalDate): RecurrenceVersionEntity?
     @Query("SELECT * FROM recurrence_versions WHERE taskId=:id ORDER BY effectiveFrom") suspend fun versions(id: String): List<RecurrenceVersionEntity>
     @Query("DELETE FROM recurrence_versions WHERE taskId=:id AND effectiveFrom>=:date") suspend fun deleteFutureVersions(id: String,date: LocalDate)

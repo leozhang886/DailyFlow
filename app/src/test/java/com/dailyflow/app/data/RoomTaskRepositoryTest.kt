@@ -99,9 +99,10 @@ class RoomTaskRepositoryTest {
     @Test fun deleteSingleKeepsTomorrowAndRemovesOnlyItsState() = runBlocking {
         val id = daily()
         repo.setCompleted(id, today, true); repo.setCompleted(id, tomorrow, true)
-        repo.delete(id, today, EditScope.SINGLE)
-        assertTrue(tasks().isEmpty()); assertTrue(tasks(tomorrow).single().completed)
-        assertEquals(1, db.taskDao().taskCount()); assertEquals(1, db.taskDao().dayStateCount())
+        rejects { repo.delete(id,today,EditScope.SINGLE) }
+        assertTrue(tasks().single().completed);assertTrue(tasks(tomorrow).single().completed)
+        assertEquals(1,db.taskDao().taskCount());assertEquals(2,db.taskDao().dayStateCount())
+        assertNotNull(db.calendarDao().completed(id,today))
     }
     @Test fun skippedOccurrenceCannotBeCompleted() = runBlocking {
         val id = daily(); repo.delete(id, today, EditScope.SINGLE)
@@ -112,8 +113,10 @@ class RoomTaskRepositoryTest {
         val id = daily(); repo.setCompleted(id, today, true)
         repo.updateContent(id, tomorrow, "明天修改", "", EditScope.SINGLE)
         repo.delete(id, today, EditScope.SERIES)
-        assertEquals(0, db.taskDao().taskCount()); assertEquals(0, db.taskDao().ruleCount())
-        assertEquals(0, db.taskDao().dayStateCount()); assertEquals(0, db.taskDao().exceptionCount())
+        assertEquals(1,db.taskDao().taskCount());assertEquals(1,db.taskDao().ruleCount())
+        assertEquals(1,db.taskDao().dayStateCount());assertEquals(1,db.taskDao().exceptionCount())
+        assertTrue(tasks().single().completed);assertTrue(tasks(tomorrow).isEmpty())
+        assertNotNull(db.taskDao().task(id)!!.stoppedFrom)
     }
     @Test fun invalidInputAndEarlierEndDateNeverLeavePartialTask() = runBlocking {
         rejects { repo.create(" ", "", today) }

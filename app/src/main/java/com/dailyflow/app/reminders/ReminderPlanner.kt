@@ -25,7 +25,7 @@ class ReminderSnapshot(
     val hasEnabled get() = configurations.any { it.enabled } || overrides.any { it.enabled }
     fun plan(key: ReminderKey, zone: ZoneId, excludeSent: Boolean = true): ReminderPlan? {
         val task = taskById[key.taskId] ?: return null
-        if (key.date < task.startDate || (excludeSent && key in sent)) return null
+        if ((task.stoppedFrom!=null && key.date>=task.stoppedFrom) || key.date < task.startDate || (excludeSent && key in sent)) return null
         val ex = exceptionsByKey[key]
         if (ex?.deleted == true || statesByKey[key]?.completed == true) return null
         val version = versionsById[task.id]?.filter { it.effectiveFrom <= key.date }?.maxByOrNull { it.effectiveFrom }
@@ -37,10 +37,9 @@ class ReminderSnapshot(
         // java.time shifts a DST gap forward and selects the earlier offset for an overlap.
         return ReminderPlan(key, local.atZone(zone).toInstant().toEpochMilli(), ex?.titleOverride ?: task.title, ex?.noteOverride ?: task.note)
     }
-    fun candidates(now: Instant, zone: ZoneId, from: LocalDate? = null): List<ReminderPlan> {
+    private fun sequence(now: Instant, zone: ZoneId, from: LocalDate? = null): Sequence<ReminderPlan> = sequence {
         val today = now.atZone(zone).toLocalDate()
         val first = from?.coerceAtMost(today)?.coerceAtLeast(today.minusDays(1)) ?: today
-        val result = mutableListOf<ReminderPlan>()
         for (task in tasks) {
             val dates = mutableSetOf<LocalDate>()
             if (rulesById[task.id] == null) dates.add(task.startDate)
@@ -50,11 +49,14 @@ class ReminderSnapshot(
                 while (date <= last) { dates.add(date); date = date.plusDays(1) }
             }
             overrides.filter { it.taskId == task.id }.forEach { dates.add(it.date) }
-            dates.forEach { date -> plan(ReminderKey(task.id, date), zone)?.let(result::add) }
+            for (date in dates) plan(ReminderKey(task.id, date), zone)?.let { yield(it) }
         }
-        return result.sortedWith(compareBy<ReminderPlan> { it.dueAt }.thenBy { it.key.taskId }.thenBy { it.key.date })
     }
-    fun next(now: Instant, zone: ZoneId): ReminderPlan? = candidates(now, zone).firstOrNull { it.dueAt > now.toEpochMilli() }
+    private val order = compareBy<ReminderPlan> { it.dueAt }.thenBy { it.key.taskId }.thenBy { it.key.date }
+    fun candidates(now: Instant, zone: ZoneId, from: LocalDate? = null): List<ReminderPlan> = sequence(now, zone, from).sortedWith(order).toList()
+    fun hasDue(now: Instant, zone: ZoneId, from: LocalDate, earliest: Long): Boolean = sequence(now, zone, from).any { it.dueAt >= earliest && it.dueAt <= now.toEpochMilli() }
+    fun due(now: Instant, zone: ZoneId, from: LocalDate, earliest: Long): List<ReminderPlan> = sequence(now, zone, from).filter { it.dueAt >= earliest && it.dueAt <= now.toEpochMilli() }.sortedWith(order).toList()
+    fun next(now: Instant, zone: ZoneId): ReminderPlan? = sequence(now, zone).filter { it.dueAt > now.toEpochMilli() }.minWithOrNull(order)
 }
 
 fun reminderTime(date: LocalDate, setting: ReminderSetting, zone: ZoneId): Instant =

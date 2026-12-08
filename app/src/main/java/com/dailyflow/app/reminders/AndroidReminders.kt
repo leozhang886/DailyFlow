@@ -13,6 +13,10 @@ import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.MainActivity
 import com.dailyflow.app.R
 import com.dailyflow.app.data.DailyFlowDatabase
+import com.dailyflow.app.backup.RestoreSynchronizer
+import com.dailyflow.app.backup.ActiveDatabase
+import com.dailyflow.app.widget.WidgetUpdates
+import java.io.File
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -95,7 +99,11 @@ object ReminderPermissions {
 
 class ReminderRuntime(private val context: Context, database: DailyFlowDatabase) {
     val notifier = AndroidReminderNotifier(context)
-    val engine = ReminderEngine(database, AndroidReminderScheduler(context), notifier, ReminderDeviceClock(), repair = ::repairWork)
+    private val scheduler = AndroidReminderScheduler(context)
+    val restoreSync = RestoreSynchronizer(database, File(context.filesDir, "backup-sync"), scheduler, notifier, { WidgetUpdates.request(context) },
+        queueWidgets={WidgetUpdates.requestRestore(context,it)},widgetsNeeded={WidgetUpdates.hasWidgets(context)})
+    private val safetyIdentity=com.dailyflow.app.backup.DatabaseLease.key(context,requireNotNull(database.openHelper.databaseName))
+    val engine = ReminderEngine(database, scheduler, notifier, ReminderDeviceClock(), repair = ::repairWork, recoverRestore = restoreSync::ready, accessAllowed = { !ActiveDatabase.rescuePending(context) && !com.dailyflow.app.backup.DatabaseOpenSafety.liveBlocked(safetyIdentity) })
     private fun repairWork(enabled: Boolean) {
         val manager = WorkManager.getInstance(context)
         if (enabled) manager.enqueueUniquePeriodicWork(REPAIR, ExistingPeriodicWorkPolicy.KEEP,

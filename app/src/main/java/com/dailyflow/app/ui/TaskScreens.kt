@@ -53,7 +53,7 @@ internal fun DailyFlowContent(model: DailyViewModel, planner: PlanningViewModel)
     Scaffold(modifier=Modifier.fillMaxSize().imePadding(),containerColor=MaterialTheme.colorScheme.background,
         topBar={TopAppBar(title={Text(when(ui.page){TaskPage.LIST->"DailyFlow";TaskPage.DETAILS->"任务详情";TaskPage.EDITOR->if(ui.editor?.taskId==null)"新建任务" else "编辑任务"},style=MaterialTheme.typography.titleLarge)},
             navigationIcon={if(ui.page!=TaskPage.LIST)TextButton(onClick=back,enabled=!ui.busy,modifier=Modifier.heightIn(min=48.dp)){Text("返回")}},
-            actions={if(ui.page==TaskPage.LIST){IconButton(onClick=planner::openManage,modifier=Modifier.testTag("openPlanning")){Icon(FlowIcons.Repeat,"重复管理")};IconButton(onClick=planner::openHistory,modifier=Modifier.testTag("openHistory")){Icon(FlowIcons.History,"历史记录")}}},
+            actions={if(ui.page==TaskPage.LIST){IconButton(onClick=planner::openManage,modifier=Modifier.testTag("openPlanning")){Icon(FlowIcons.Repeat,"重复管理")};IconButton(onClick=planner::openHistory,modifier=Modifier.testTag("openHistory")){Icon(FlowIcons.History,"历史记录")};TextButton(onClick=LocalOpenDataSettings.current,modifier=Modifier.testTag("openDataSettings")){Text("设置")}}},
             colors=TopAppBarDefaults.topAppBarColors(containerColor=MaterialTheme.colorScheme.background))},
         snackbarHost={SnackbarHost(snack)},
         floatingActionButton={if(ui.page==TaskPage.LIST)ExtendedFloatingActionButton(onClick=model::newTask,text={Text("新建任务")},icon={Icon(FlowIcons.Add,null)},modifier=Modifier.testTag("newTask"))},
@@ -192,6 +192,8 @@ private fun TaskDetails(task:TaskOccurrence,ui:TaskInteractionState,model:DailyV
         Text(task.title,style=MaterialTheme.typography.headlineMedium)
         Text(task.date.toString()+" · "+timeLabel(task.scheduledMinute),style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
         StatusPill(if(task.completed)"状态：已完成" else "状态：未完成",emphasis=task.completed)
+        if(task.completed && task.completedAt!=null)Text((if(task.historyContentOrigin=="LEGACY_CURRENT")"旧版状态记录时间：" else "完成时间：")+java.time.Instant.ofEpochMilli(task.completedAt).atZone(java.time.ZoneId.systemDefault()).toLocalDateTime().toString())
+        if(task.completed && task.historyContentOrigin=="LEGACY_CURRENT")NoticeCard("旧记录：完成时的原始内容无法还原，当前显示已保留的可读内容。时间来自旧状态记录，无法确认是否为最初完成时刻。")
         ui.error?.let{NoticeCard(it,error=true)}
         readError?.let{NoticeCard(it,error=true,action={TextButton(onClick=model::retryDay){Text("重试加载")}})}
         if(task.overridden)NoticeCard("已针对这一天单独修改，其他日期不受影响。")

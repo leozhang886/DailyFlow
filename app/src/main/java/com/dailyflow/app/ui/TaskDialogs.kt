@@ -63,11 +63,11 @@ fun ScopeChoices(scope:EditScope,busy:Boolean,select:(EditScope)->Unit){
                 border=BorderStroke(1.dp,if(chosen)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)){
                 Row(Modifier.fillMaxWidth().heightIn(min=56.dp).selectable(chosen,enabled=!busy,role=Role.RadioButton,onClick={select(value)}).padding(horizontal=8.dp,vertical=8.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
                     RadioButton(selected=chosen,onClick=null,enabled=!busy)
-                    Text(if(entire)"整个系列（包含历史）" else "仅这一天",Modifier.weight(1f).padding(horizontal=8.dp),style=MaterialTheme.typography.bodyLarge)
+                    Text(if(entire)"整个系列" else "仅这一天",Modifier.weight(1f).padding(horizontal=8.dp),style=MaterialTheme.typography.bodyLarge)
                 }
             }
         }
-        Text(if(scope==EditScope.SINGLE)"只影响所选日期，其他日期保持独立。" else "整个系列操作包含过去与未来；已有的单日内容覆盖仍优先。",
+        Text(if(scope==EditScope.SINGLE)"只影响所选日期，其他日期保持独立。" else "系列内容修改保留完成时快照；停止系列只影响今后未完成的任务。",
             style=MaterialTheme.typography.bodySmall,color=if(scope==EditScope.SERIES)MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -79,7 +79,7 @@ fun ActionDialogs(ui:TaskInteractionState,model:DailyViewModel){
     ui.deletePrompt?.let{prompt->AlertDialog(onDismissRequest=model::dismissDelete,title={Text("确认删除任务？")},text={ScrollableDialogText{
         Text(prompt.task.title,style=MaterialTheme.typography.titleMedium);Text(prompt.task.date.toString())
         if(prompt.task.recurring)ScopeChoices(prompt.scope,ui.busy,model::selectDeleteScope)
-        Text(when{prompt.task.recurring&&prompt.scope==EditScope.SERIES->"整个系列及其历史完成记录将被删除，无法撤销。";prompt.task.recurring->"仅删除这一天，可在重复管理的单日例外中恢复任务；该日完成记录不会恢复。";else->"一次性任务及其完成记录将被删除，无法撤销。"},color=MaterialTheme.colorScheme.error)
+        Text(when{prompt.task.recurring&&prompt.scope==EditScope.SERIES->"将停止今后未完成的系列任务；历史和已完成记录保留。";prompt.task.recurring->"仅删除这一天，可在重复管理的单日例外中恢复任务；该日完成记录不会恢复。";else->"未完成的一次性任务将被删除；已完成记录将保留。"},color=MaterialTheme.colorScheme.error)
         ui.error?.let{NoticeCard(it,error=true)}
     }},confirmButton={TextButton(onClick=model::confirmDelete,enabled=!ui.busy,colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.error),modifier=Modifier.testTag("confirmDelete")){Text(if(ui.busy)"删除中…" else "确认删除")}},dismissButton={TextButton(onClick=model::dismissDelete,enabled=!ui.busy){Text("取消")}})}
     if(ui.discardPrompt)AlertDialog(onDismissRequest=model::stayInEditor,title={Text("放弃未保存的修改？")},text={Text("这些修改尚未保存。")},confirmButton={TextButton(onClick=model::discardEditor,modifier=Modifier.testTag("discardDraft")){Text("放弃修改")}},dismissButton={TextButton(onClick=model::stayInEditor){Text("继续编辑")}})

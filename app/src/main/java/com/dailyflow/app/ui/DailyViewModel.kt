@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.dailyflow.app.domain.*
+import com.dailyflow.app.backup.BackupDiskSpace
 import com.dailyflow.app.reminders.ReminderDeviceClock
 import com.dailyflow.app.reminders.reminderTime
 import java.time.Clock
@@ -44,7 +45,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     }
     val state: StateFlow<DayUiState> = combine(dayData, actionError, options, ordering) { data, error, selection, busy ->
         data.copy(error = error ?: data.error, options = selection, ordering = busy) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value))
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value, loading = true))
 
     init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
     fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date; saved["selectedDate"]=date.toString() }
@@ -214,7 +215,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 selectDate(if (editor.dateLocked) requireNotNull(editor.occurrenceDate) else editor.draft.date)
                 mutableInteraction.value = TaskInteractionState(message = if (editor.taskId == null) "已创建任务" else "已保存修改")
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "保存失败，内容已保留，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "保存失败，内容已保留，请重试"
+                mutableInteraction.value = interaction.value.copy(busy = false, error = error)
+            }
         }
     }
     fun requestDelete(task: TaskOccurrence) {
@@ -235,7 +239,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 repository.delete(prompt.task.taskId, prompt.task.date, if (prompt.task.recurring) prompt.scope else EditScope.SINGLE)
                 mutableInteraction.value = TaskInteractionState(message = "已删除任务")
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "删除失败，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "删除失败，请重试"
+                mutableInteraction.value = interaction.value.copy(busy = false, error = error)
+            }
         }
     }
     fun requestBack() {
@@ -264,7 +271,11 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 repository.setCompleted(task.taskId, task.date, completed); actionError.value = null
                 mutableInteraction.value = interaction.value.copy(message = if (completed) "已完成" else "已撤销完成", error = null)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { actionError.value = "保存失败，请重试"; mutableInteraction.value = interaction.value.copy(error = "保存失败，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "保存失败，请重试"
+                actionError.value = error
+                mutableInteraction.value = interaction.value.copy(error = error)
+            }
             finally { pending.value = pending.value - key }
         }
     }

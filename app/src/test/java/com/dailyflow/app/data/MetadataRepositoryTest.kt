@@ -37,8 +37,9 @@ class MetadataRepositoryTest {
         val id = repo.createTask(TaskDraft("系列", "原备注", date, 600, Priority.LOW, RecurrenceRule(Frequency.DAILY)))
         repo.setCompleted(id, date, true)
         repo.updateTask(id, date, TaskDraft("仅当天", "", date, null, Priority.HIGH, RecurrenceRule(Frequency.DAILY)), EditScope.SINGLE)
-        assertNull(row().scheduledMinute); assertEquals("", row().note); assertTrue(row().completed)
-        assertEquals(Priority.HIGH, row().priority)
+        assertEquals(600,row().scheduledMinute);assertEquals("原备注",row().note);assertTrue(row().completed)
+        assertEquals(Priority.LOW,row().priority)
+        val current=db.taskDao().exception(id,date)!!;assertTrue(current.timeOverridden);assertNull(current.scheduledMinuteOverride);assertEquals("",current.noteOverride);assertEquals(Priority.HIGH,current.priorityOverride)
         assertEquals(600, row(date.plusDays(1)).scheduledMinute); assertEquals(Priority.LOW, row(date.plusDays(1)).priority)
         assertFalse(row(date.plusDays(1)).completed)
     }
@@ -58,9 +59,9 @@ class MetadataRepositoryTest {
     @Test fun movingOneTimeTaskMovesItsCompletionOnly() = runBlocking {
         val id = repo.createTask(TaskDraft("移动", date = date))
         repo.setCompleted(id, date, true)
-        repo.updateTask(id, date, TaskDraft("移动后", date = date.plusDays(1)), EditScope.SINGLE)
-        assertTrue(repo.observeDay(date).first().isEmpty())
-        assertTrue(row(date.plusDays(1)).completed); assertEquals(1, db.taskDao().dayStateCount())
+        val before=row()
+        try{repo.updateTask(id,date,TaskDraft("移动后",date=date.plusDays(1)),EditScope.SINGLE);fail("completed original date is protected")}catch(_:IllegalArgumentException){}
+        assertEquals(before,row());assertTrue(repo.observeDay(date.plusDays(1)).first().isEmpty());assertEquals(1,db.taskDao().dayStateCount())
     }
     @Test fun recurringDateAndRuleChangesAreRejectedAtomically() = runBlocking {
         val rule = RecurrenceRule(Frequency.DAILY)
@@ -107,9 +108,9 @@ class MetadataRepositoryTest {
         assertEquals("旧备注", row(date.plusDays(1)).note)
         assertNull(row().scheduledMinute); assertEquals(Priority.NORMAL, row().priority)
         repo.updateTask("old", date, TaskDraft("新单次", date = date, scheduledMinute = 100, priority = Priority.HIGH, rule = RecurrenceRule(Frequency.DAILY)), EditScope.SINGLE)
-        assertEquals(100, row().scheduledMinute); assertTrue(row().completed)
+        assertNull(row().scheduledMinute);assertEquals(100,db.taskDao().exception("old",date)!!.scheduledMinuteOverride);assertTrue(row().completed)
         db.close(); db = DailyFlowDatabase.open(context, name); repo = RoomTaskRepository(db)
-        assertEquals(Priority.HIGH, row().priority)
+        assertEquals(Priority.NORMAL,row().priority);assertEquals(Priority.HIGH,db.taskDao().exception("old",date)!!.priorityOverride)
         db.close(); context.deleteDatabase(name); Unit
     }
 }

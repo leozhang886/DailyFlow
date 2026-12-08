@@ -98,11 +98,11 @@ class CoreComposeInteractionTest {
         create("UI-整个系列", daily = true)
         compose.onNodeWithText("UI-整个系列").performClick()
         compose.onNodeWithTag("deleteTask").performClick()
-        compose.onNodeWithText("整个系列（包含历史）").performClick()
-        compose.onNodeWithText("整个系列及其历史完成记录将被删除，无法撤销。").assertExists()
+        compose.onNodeWithText("整个系列").performClick()
+        compose.onNodeWithText("将停止今后未完成的系列任务；历史和已完成记录保留。").assertExists()
         compose.onNodeWithTag("confirmDelete").performClick()
         compose.waitUntil(10000) { model.interaction.value.page == TaskPage.LIST && model.state.value.tasks.isEmpty() }
-        assertEquals(0, runBlocking { app.database.taskDao().taskCount() })
+        assertEquals(1,runBlocking{app.database.taskDao().taskCount()});assertNotNull(runBlocking{app.database.taskDao().tasksForOrdering().single().stoppedFrom})
     }
 
 }

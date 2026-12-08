@@ -25,9 +25,6 @@ import java.time.format.DateTimeFormatter
 @Composable
 fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
     val state by planner.state.collectAsStateWithLifecycle()
-    val series by planner.series.collectAsStateWithLifecycle()
-    val exceptions by planner.exceptions.collectAsStateWithLifecycle()
-    val history by planner.history.collectAsStateWithLifecycle()
     val month by planner.historyMonth.collectAsStateWithLifecycle()
     var effectivePicker by rememberSaveable{mutableStateOf(false)};var untilPicker by rememberSaveable{mutableStateOf(false)};var historyPicker by rememberSaveable{mutableStateOf(false)}
     val managerScroll=rememberLazyListState();val historyScroll=rememberLazyListState();val exceptionScroll=rememberLazyListState()
@@ -41,7 +38,8 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
             secondary="取消编辑",secondaryTag="cancelRuleEdit",secondaryEnabled=!state.busy)}){padding->
         PageFrame(Modifier.padding(padding).consumeWindowInsets(padding)){
             when(state.page){
-                PlanningPage.MANAGE->LazyColumn(state=managerScroll,modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
+                PlanningPage.MANAGE->{val series by planner.series.collectAsStateWithLifecycle()
+                    LazyColumn(state=managerScroll,modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
                     item{SectionTitle("让日常安排自动出现","每天或每周重复，一次调整，清晰掌握生效范围。")}
                     state.message?.let{item{NoticeCard(it)}};state.error?.let{item{NoticeCard(it,error=true)}}
                     item{LoadingState(series,planner::retry)}
@@ -63,7 +61,7 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                             }
                         }
                     }
-                }
+                }}
                 PlanningPage.RULE->state.form?.let{form->
                     val settings=form.settings
                     Column(Modifier.fillMaxSize().verticalScroll(ruleScroll).padding(20.dp),verticalArrangement=Arrangement.spacedBy(18.dp)){
@@ -86,7 +84,8 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                         Text("新的间隔以生效日所在日/周为起点，保存前会再次确认。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                PlanningPage.EXCEPTIONS->LazyColumn(state=exceptionScroll,modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
+                PlanningPage.EXCEPTIONS->{val exceptions by planner.exceptions.collectAsStateWithLifecycle()
+                    LazyColumn(state=exceptionScroll,modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
                     item{SectionTitle(state.exceptionSeries?.title.orEmpty(),"单独改过或删除过的日期会出现在这里。")}
                     state.message?.let{item{NoticeCard(it)}};state.error?.let{item{NoticeCard(it,error=true)}};item{LoadingState(exceptions,planner::retry)}
                     if(!exceptions.loading&&!exceptions.error&&exceptions.items.isEmpty())item{NoticeCard("没有单日修改或删除记录。")}
@@ -97,8 +96,9 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                             OutlinedButton(onClick={planner.requestRecovery(e)},enabled=!state.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("recover_"+e.date)){Text(if(e.deleted)"恢复这一天的任务" else "清除这一天的修改")}
                         }
                     }}
-                }
-                PlanningPage.HISTORY->LazyColumn(state=historyScroll,modifier=Modifier.fillMaxSize().testTag("historyList"),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                }}
+                PlanningPage.HISTORY->{val history by planner.history.collectAsStateWithLifecycle()
+                    LazyColumn(state=historyScroll,modifier=Modifier.fillMaxSize().testTag("historyList"),contentPadding=PaddingValues(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
                     item{Surface(shape=MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.surface){Column(Modifier.fillMaxWidth().padding(14.dp),horizontalAlignment=Alignment.CenterHorizontally){
                         TextButton(onClick={historyPicker=true},modifier=Modifier.heightIn(min=48.dp).testTag("historyMonthPicker")){Icon(FlowIcons.Calendar,null);Spacer(Modifier.width(8.dp));Text(month.format(DateTimeFormatter.ofPattern("yyyy年M月")),style=MaterialTheme.typography.titleLarge)}
                         Row(Modifier.fillMaxWidth()){TextButton(onClick={planner.moveMonth(-1)},enabled=month.year>1||month.monthValue>1,modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("上个月")};TextButton(onClick={planner.moveMonth(1)},enabled=month<YearMonth.now(),modifier=Modifier.weight(1f).heightIn(min=48.dp)){Text("下个月")}}
@@ -115,7 +115,7 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                             }
                         }}
                     }
-                }
+                }}
                 null->Unit
             }
         }
