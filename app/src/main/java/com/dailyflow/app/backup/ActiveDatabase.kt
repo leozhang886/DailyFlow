@@ -19,24 +19,64 @@ object ActiveDatabase {
             requireBackup(size == 16 && header.contentEquals("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)), "当前数据文件无法安全打开，已停止创建或覆盖数据库")
         }
     }
-    fun selectedName(context: Context): String {
-        val file = pointer(context)
-        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) {
-            val database = context.getDatabasePath("dailyflow.db")
-            requireBackup(database.exists() || listOf("-wal", "-shm", "-journal").none { File(database.path + it).exists() }, "主库缺失但旁文件仍在，已停止创建空库")
-            verifyHeader(context, "dailyflow.db"); return "dailyflow.db"
+    internal data class Selection(val name: String, val conflictSha256: String? = null) {
+        fun json(): JSONObject = JSONObject().put("format", if (conflictSha256 == null) 1 else 2).put("name", name)
+            .apply { conflictSha256?.let { put("conflictSha256", it) } }
+
+        companion object {
+            fun parse(json: JSONObject): Selection {
+                val format = json.getInt("format")
+                requireBackup(format == 1 && json.length() == 2 || format == 2 && json.length() == 3)
+                val name = json.getString("name")
+                val digest = if (format == 2) json.getString("conflictSha256") else null
+                requireBackup(validName(name) && (digest == null || digest.matches(Regex("[0-9a-f]{64}"))))
+                return Selection(name, digest)
+            }
         }
+    }
+
+    private fun hasPointer(file: AtomicFile) = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
+
+    // The provisional target may be invalid. Read its identity without authorizing its use.
+    internal fun readSelection(context: Context): Selection {
+        val file = pointer(context)
+        if (!hasPointer(file)) return Selection("dailyflow.db")
         return try {
             requireBackup(file.baseFile.length() <= 4096 && File(file.baseFile.path + ".bak").length() <= 4096)
-            val bytes = file.openRead().use { stream -> val content = stream.readBytes(); requireBackup(content.size <= 4096); content }
-            val json = JSONObject(bytes.toString(Charsets.UTF_8)); requireBackup((json.length()==2 && json.getInt("format")==1) || (json.length()==3 && json.getInt("format")==2)); if(json.getInt("format")==2)ConflictPreservation.verifyBinding(context,json.getString("name"),json.getString("conflictSha256"))
-            json.getString("name").also { requireBackup(validName(it) && context.getDatabasePath(it).isFile, "活动数据库记录无效；不会创建空库替代"); verifyHeader(context, it) }
-        } catch (e: BackupFailure) { throw e } catch (_: Exception) { throw BackupFailure("活动数据库记录损坏；不会创建空库替代") }
+            val bytes = file.openRead().use { stream ->
+                val content = stream.readBytes()
+                requireBackup(content.size <= 4096)
+                content
+            }
+            Selection.parse(JSONObject(bytes.toString(Charsets.UTF_8)))
+        } catch (e: BackupFailure) { throw e }
+        catch (_: Exception) { throw BackupFailure("活动数据库记录损坏；不会创建空库替代") }
     }
-    internal fun activate(context: Context, name: String, conflictSha256:String?=null) {
-        requireBackup(validName(name) && name != "dailyflow.db" && context.getDatabasePath(name).isFile)
-        requireBackup(!retired(context,name))
-        writeAtomic(pointer(context), JSONObject().put("format",if(conflictSha256==null)1 else 2).put("name",name).apply{if(conflictSha256!=null)put("conflictSha256",conflictSha256)}.toString().toByteArray(Charsets.UTF_8))
+
+    internal fun verifyRetained(context: Context, selection: Selection) {
+        requireBackup(validName(selection.name) && DatabaseFileLifecycle.regular(context.getDatabasePath(selection.name)),
+            "活动数据库记录无效；不会创建空库替代")
+        selection.conflictSha256?.let { ConflictPreservation.verifyBinding(context, selection.name, it) }
+        verifyHeader(context, selection.name)
+    }
+
+    fun selectedName(context: Context): String {
+        val selection = readSelection(context)
+        val database = context.getDatabasePath(selection.name)
+        if (!hasPointer(pointer(context)) && selection.name == "dailyflow.db" && !database.exists()) {
+            requireBackup(DatabaseFileLifecycle.groupAbsent(database), "主库缺失但旁文件仍在，已停止创建空库")
+            verifyHeader(context, selection.name)
+        } else {
+            verifyRetained(context, selection)
+        }
+        return selection.name
+    }
+
+    internal fun writeSelection(context: Context, selection: Selection) {
+        requireBackup(validName(selection.name) && DatabaseFileLifecycle.regular(context.getDatabasePath(selection.name)))
+        requireBackup(!retired(context, selection.name))
+        writeAtomic(pointer(context), selection.json().toString().toByteArray(Charsets.UTF_8))
+        requireBackup(readSelection(context) == selection, "活动数据库指针未能读回确认")
     }
     private fun retirement(context:Context,name:String)=File(context.filesDir,"backup-merge-retired/$name.json")
     internal fun retired(context:Context,name:String):Boolean {
@@ -48,8 +88,20 @@ object ActiveDatabase {
         requireBackup(validName(name) && validName(replacement) && name!=replacement)
         val expected=JSONObject().put("format",1).put("source",name).put("replacement",replacement).put("state","ORIGINAL_RETAINED")
         val file=retirement(context,name)
-        if(retired(context,name))requireBackup(DatabaseFileLifecycle.read(file).toString()==expected.toString(),"原件归档记录不一致，恢复计划保留")
-        else DatabaseFileLifecycle.write(file,expected)
+        val previous = File(file.path + ".bak")
+        val draft = File(file.path + ".new")
+        if (DatabaseFileLifecycle.present(file) || DatabaseFileLifecycle.present(previous)) {
+            requireBackup(listOf(file, previous).filter(DatabaseFileLifecycle::present).all {
+                DatabaseFileLifecycle.regular(it) && it.length() in 1..4096
+            }, "原件归档记录无法确认，恢复计划保留")
+            val actual = AtomicFile(file).openRead().use { JSONObject(it.readBytes().toString(Charsets.UTF_8)) }
+            requireBackup(actual.toString() == expected.toString(), "原件归档记录不一致，恢复计划保留")
+        } else {
+            // A draft left by an interrupted atomic write is unpublished. Recreate the
+            // same retirement record only from the caller's verified publication.
+            requireBackup(DatabaseFileLifecycle.absent(draft) || DatabaseFileLifecycle.regular(draft))
+            DatabaseFileLifecycle.write(file, expected)
+        }
     }
     fun rescuePending(context: Context) = File(context.filesDir, "data-rescue/request.json").exists() || File(context.filesDir, "data-rescue/request.json.bak").exists()
     internal fun writeAtomic(file: AtomicFile, bytes: ByteArray) {

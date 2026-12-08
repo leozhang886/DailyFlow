@@ -305,6 +305,7 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     private fun current(token: String): PreparedImport {
         val p = prepared; requireBackup(p != null && p.preview.token == token, "预览已失效，请重新选择备份")
         requireBackup(BackupFormat.sha(p!!.archive) == p.preview.sha256 && BackupFormat.sha(p.unpacked.data) == p.preview.manifest.dataSha256, "预览后备份内容发生变化，请重新校验")
+        requireBackup(p.files.checkedInput() == p.preview.manifest, "预览附件已变化，请保留原备份并重新校验")
         BackupSchema.checkDatabase(p.stage.openHelper.readableDatabase); return p
     }
     fun recentSnapshots(): List<File> = directory.listFiles()?.filter { it.isFile && it.name.matches(Regex("DailyFlow-pre-restore-[0-9]+-[0-9a-f]{32}\\.dfbackup")) }?.sortedByDescending { it.name } ?: emptyList()

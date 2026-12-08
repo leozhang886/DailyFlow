@@ -32,22 +32,40 @@ internal object ConflictPreservation {
         return file
     }
 
-    fun install(context: Context, name: String, bundle: File?): String? {
+    fun install(context: Context, name: String, bundle: File?, expected: String?, fault: (String) -> Unit) {
         requireBackup(ActiveDatabase.validName(name))
-        if (bundle == null) return null
+        verifyAttachment(bundle, expected)
+        if (bundle == null) {
+            verifyPublicationBinding(context, name, expected)
+            return
+        }
+        val digest = requireNotNull(expected)
         validate(bundle)
-        val target = store(context, name); target.parentFile!!.mkdirs()
-        if (DatabaseFileLifecycle.present(target)) requireBackup(DatabaseFileLifecycle.regular(target) && BackupFormat.sha(target) == BackupFormat.sha(bundle), "已有冲突仓与新库不一致")
-        else {
-            // A process exit during the copy must not publish a partial active archive.
-            val partial = File.createTempFile("conflict-install-", ".partial", target.parentFile)
+        val target = store(context, name)
+        val directory = requireNotNull(target.parentFile)
+        requireBackup(directory.isDirectory || directory.mkdirs())
+        if (!DatabaseFileLifecycle.present(target)) {
+            val partial = File.createTempFile("conflict-install-", ".partial", directory)
+            fault("attachment-staging-started")
             bundle.inputStream().use { BackupFormat.copyBounded(it, partial, MAX_BUNDLE) }
             FileOutputStream(partial, true).use { it.fd.sync() }
-            requireBackup(BackupFormat.sha(partial) == BackupFormat.sha(bundle), "冲突仓副本校验失败")
+            verifyAttachment(partial, digest)
+            fault("attachment-staging-verified")
+            verifyAttachment(partial, digest)
             requireBackup(DatabaseFileLifecycle.absent(target) && partial.renameTo(target), "冲突仓无法安全发布")
         }
-        requireBackup(BackupFormat.sha(target) == BackupFormat.sha(bundle))
-        return BackupFormat.sha(target)
+        verifyPublicationBinding(context, name, digest)
+    }
+
+    internal fun verifyAttachment(file: File?, expected: String?) {
+        if (expected == null) requireBackup(file == null, "恢复输入包含未声明的冲突附件")
+        else requireBackup(expected.matches(hash) && file != null && DatabaseFileLifecycle.regular(file) &&
+            BackupFormat.sha(file) == expected, "恢复冲突附件与已验证哈希不一致，恢复计划已保留")
+    }
+
+    internal fun verifyPublicationBinding(context: Context, name: String, expected: String?) {
+        if (expected == null) requireBackup(DatabaseFileLifecycle.absent(store(context, name)), "新库存在未声明的冲突附件")
+        else verifyBinding(context, name, expected)
     }
 
     fun verifyBinding(context: Context, name: String, expected: String) {

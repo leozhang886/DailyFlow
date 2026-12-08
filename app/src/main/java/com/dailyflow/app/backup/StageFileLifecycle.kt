@@ -58,7 +58,7 @@ internal class StageFileLifecycle private constructor(
         }
     }
 
-    private fun checkedInput(): BackupManifest {
+    fun checkedInput(): BackupManifest {
         val files = input.listFiles() ?: throw BackupFailure("暂存输入缺失")
         requireBackup(input.canonicalFile == File(folder.canonicalFile, "input") &&
             (files.map { it.name }.toSet() == BackupFormat.entryNames || files.map { it.name }.toSet() == BackupFormat.extendedEntryNames) && files.all(DatabaseFileLifecycle::regular))

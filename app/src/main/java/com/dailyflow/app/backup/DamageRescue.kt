@@ -31,7 +31,11 @@ object DamageRescue {
     }
     internal fun blocksSource(context: Context, name: String): Boolean {
         if(!ActiveDatabase.rescuePending(context))return false
-        return try { val names=readRequest(context).getJSONArray("sourceNames");(0 until names.length()).any{names.getString(it)==name} }
+        return try {
+            val request = readRequest(context)
+            val names = request.getJSONArray("sourceNames")
+            (0 until names.length()).any { names.getString(it) == name } || request.optString("activationName") == name
+        }
         catch(_:Exception){true}
     }
     internal fun mergePending(context:Context):Boolean = ActiveDatabase.rescuePending(context) &&
@@ -56,7 +60,14 @@ object DamageRescue {
         requireBackup(names.isNotEmpty() && names.all(ActiveDatabase::validName), "无法确认原数据库位置，已停止救援")
         requireBackup(names.any { name -> listOf("", "-wal", "-shm", "-journal").any { File(context.getDatabasePath(name).path + it).isFile } }, "没有可封存的数据库原件，未创建空库")
         val id = uuid(); val incoming = File(directory, "incoming-$id.dfbackup")
-        archive.inputStream().use { BackupFormat.copyBounded(it, incoming) }; requireBackup(BackupFormat.sha(incoming) == preview.sha256)
+        val partial = File(directory, "incoming-$id.partial")
+        requireBackup(DatabaseFileLifecycle.absent(incoming) && DatabaseFileLifecycle.absent(partial))
+        archive.inputStream().use { BackupFormat.copyBounded(it, partial) }
+        requireBackup(DatabaseFileLifecycle.regular(partial) && partial.length() == preview.bytes &&
+            BackupFormat.sha(partial) == preview.sha256, "保存恢复输入时内容发生变化")
+        java.nio.file.Files.move(partial.toPath(), incoming.toPath())
+        requireBackup(DatabaseFileLifecycle.regular(incoming) && BackupFormat.sha(incoming) == preview.sha256,
+            "已保存恢复输入校验失败")
         val request = JSONObject().put("format", 1).put("id", id).put("archive", incoming.name).put("sha256", preview.sha256).put("sourceNames", JSONArray(names))
         if(sourceDataSha256!=null){requireBackup(sourceDataSha256.matches(Regex("[0-9a-f]{64}")) && names.size==1);request.put("mergeSourceDataSha256",sourceDataSha256)}
         ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
@@ -87,16 +98,20 @@ object DamageRescue {
                     current.all { DatabaseFileLifecycle.regular(it) && BackupFormat.sha(it) == originalHashes[it.absolutePath] },
                     "原件或旁文件在检查后发生变化，未切换数据库")
             }
-            fun requireExpectedSelection(target: String? = null) {
-                val selected = ActiveDatabase.selectedName(context)
-                requireBackup(selected == names.single() || selected == target,
-                    "活动数据库身份已变化，未切换数据库")
-            }
-            if (merge) {
+            val existingPublication = RestorePublication.read(request)
+            val previousSelection = if (merge) {
                 requireBackup(names.size == 1, "合并恢复原库身份未确认")
-                requireExpectedSelection(request.optString("activationName").ifEmpty { null })
+                val selected = ActiveDatabase.readSelection(context)
+                val previous = existingPublication?.previous ?: selected
+                requireBackup(previous.name == names.single() && when {
+                    existingPublication == null -> selected == previous
+                    existingPublication.verified -> selected == existingPublication.target
+                    else -> selected == previous || selected == existingPublication.target
+                }, "活动数据库身份或旧计划发布状态无法确认，原件和恢复计划已保留")
+                if (selected == previous) ActiveDatabase.verifyRetained(context, previous)
                 WalEvidence.checkedWal(context.getDatabasePath(names.single()))
-            }
+                previous
+            } else null
             val totalBytes = originals.sumOf { it.length() }; requireBackup(totalBytes >= 0 && totalBytes < Long.MAX_VALUE / 3 && freeBytes() >= totalBytes * 2 + 96L * 1024 * 1024, "空间不足，原件未被覆盖，救援已停止")
             val baseline = JSONArray(originals.sortedBy { it.name }.map { file ->
                 JSONObject().put("name", file.name).put("bytes", file.length())
@@ -206,9 +221,13 @@ object DamageRescue {
             requireBackup(decoded.manifest.counts.filterKeys { it !in setOf("reminder_alarm", "reminder_deliveries") }.values.sum() > 0, "空备份不能替代损坏原库")
             requireBackup(request.has("mergeSourceDataSha256"),"此旧恢复计划没有当前历史合并校验，不能直接用备份替换原库。封存原件、备份及副本检查资料已保留，请先核验当前数据。")
             progress("正在从已验证备份建立独立新库")
-            val newName = if (request.has("activationName")) request.getString("activationName") else "dailyflow-restored-${uuid()}.db"
+            val prior = requireNotNull(previousSelection)
+            val attachmentSha = decoded.manifest.conflictBundleSha256
+            ConflictPreservation.verifyAttachment(decoded.conflicts, attachmentSha)
+            // Leave any unpublished legacy candidate in place. Build its replacement under a fresh name.
+            val newName = existingPublication?.target?.name ?: ("dailyflow-restored-" + uuid() + ".db")
             requireBackup(ActiveDatabase.validName(newName) && newName != "dailyflow.db")
-            if (!request.has("activationName")) {
+            if (existingPublication == null) {
                 requireBackup(!context.getDatabasePath(newName).exists()); val restored = DailyFlowDatabase.open(context, newName)
                 try {
                     restored.withTransaction {
@@ -246,32 +265,83 @@ object DamageRescue {
                     BackupSchema.checkDatabase(reopened.openHelper.readableDatabase)
                     reopened.openHelper.readableDatabase.query("SELECT count(*) FROM tasks").use{requireBackup(it.moveToFirst() && it.getLong(0)==decoded.manifest.counts.getValue("tasks"))}
                 } finally{reopened.close()}
-                val actual = context.getDatabasePath(newName); FileOutputStream(actual, true).use { it.fd.sync() }
-                request.put("activationName", newName).put("activationSha256", BackupFormat.sha(actual)); ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
-            } else requireBackup(BackupFormat.sha(context.getDatabasePath(newName)) == request.getString("activationSha256"), "已生成的新库发生变化，已停止切换")
-            leases.add(DatabaseLease.acquire(context, newName))
-            requireUnchangedOriginals()
-            progress("新库已验证，正在切换活动库；原件继续保留")
-            fault("before-activation")
-            val conflictSha = ConflictPreservation.install(context, newName, decoded.conflicts)
-            fault("before-pointer-write")
-            // Source and target leases and the operation lease span this check and publication.
-            requireExpectedSelection(newName)
-            WalEvidence.checkedWal(context.getDatabasePath(names.single()))
-            val target = context.getDatabasePath(newName)
-            requireBackup(DatabaseFileLifecycle.regular(target) &&
-                DatabaseFileLifecycle.suffixes.drop(1).all { DatabaseFileLifecycle.absent(File(target.path + it)) } &&
-                BackupFormat.sha(target) == request.getString("activationSha256"), "新库或旁文件在验证后变化，未切换")
-            requireBackup(DatabaseFileLifecycle.regular(archive) && BackupFormat.sha(archive) == request.getString("sha256"),
-                "恢复输入在验证后变化，未切换")
-            requireUnchangedOriginals()
-            ActiveDatabase.activate(context, newName, conflictSha)
-            if(request.has("mergeSourceDataSha256"))names.forEach{ActiveDatabase.retire(context,it,newName)}
-            fault("after-activation")
-            val receipt = JSONObject().put("format", 1).put("activatedDatabase", newName).put("tasks", decoded.manifest.counts.getValue("tasks")).put("originalFiles", originals.size).put("readableRecords", readable).put("originalHashesUnchanged", true)
+                requireBackup(BackupFormat.sha(decoded.data) == decoded.manifest.dataSha256,
+                    "生成新库期间暂存数据发生变化")
+                leases.add(DatabaseLease.acquire(context, newName))
+                RestorePublication.prepare(context, request, prior, newName, attachmentSha, decoded.manifest.counts.getValue("tasks"))
+                ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
+            } else {
+                leases.add(DatabaseLease.acquire(context, newName))
+            }
+            val publication = requireNotNull(RestorePublication.read(request))
+            requireBackup(publication.target.conflictSha256 == attachmentSha &&
+                decoded.archiveSha256 == request.getString("sha256"), "发布记录与固定的恢复输入不一致")
+            val expectedTasks = decoded.manifest.counts.getValue("tasks")
+            fun verifyInputAndOriginals() {
+                requireBackup(DatabaseFileLifecycle.regular(archive) && BackupFormat.sha(archive) == request.getString("sha256"),
+                    "恢复输入在验证后变化，恢复计划已保留")
+                WalEvidence.checkedWal(context.getDatabasePath(prior.name))
+                requireUnchangedOriginals()
+            }
+
+            // Publishing the pointer and verifying the opened database are separate durable phases.
+            // An interruption after publication leaves the pending plan in place for readback.
+            val selected = ActiveDatabase.readSelection(context)
+            if (selected == prior && !publication.verified) {
+                requireUnchangedOriginals()
+                progress("新库已验证，正在切换活动库；原件继续保留")
+                fault("before-activation")
+                ConflictPreservation.install(context, newName, decoded.conflicts, attachmentSha, fault)
+                fault("ready-to-publish")
+                fault("before-pointer-write")
+                requireBackup(ActiveDatabase.readSelection(context) == prior, "原活动指针在切换前变化")
+                ActiveDatabase.verifyRetained(context, prior)
+                verifyInputAndOriginals()
+                publication.verifyFiles(context)
+                ActiveDatabase.writeSelection(context, publication.target)
+                fault("after-activation")
+            } else {
+                requireBackup(selected == publication.target, "恢复发布状态无法确认")
+            }
+            try {
+                // All three leases span pointer publication, the native readback and the durable commit.
+                publication.verifyOpened(context, expectedTasks, fault)
+                fault("after-active-verification")
+                verifyInputAndOriginals()
+                publication.verifyFiles(context)
+            } catch (failure: Exception) {
+                if (!publication.verified && !ActiveDatabase.retired(context, prior.name) &&
+                    runCatching { ActiveDatabase.readSelection(context) == publication.target }.getOrDefault(false)) {
+                    try {
+                        requireUnchangedOriginals()
+                        publication.rollbackUnverified(context)
+                    } catch (rollbackFailure: Exception) {
+                        failure.addSuppressed(rollbackFailure)
+                        throw BackupFailure("新库未验证，无法确认原指针回退；恢复计划和原件已保留").apply { initCause(failure) }
+                    }
+                }
+                throw failure
+            }
+
+            // A failed or interrupted write of this record can be resolved from disk on the next start.
+            if (!publication.verified) {
+                request.getJSONObject("publication").put("verified", true)
+                ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
+                requireBackup(RestorePublication.read(readRequest(context))?.verified == true, "新活动库验证记录未能读回")
+            }
+            fault("before-retirement")
+            verifyInputAndOriginals()
+            publication.verifyFiles(context)
+            requireBackup(ActiveDatabase.readSelection(context) == publication.target, "活动数据库身份已变化")
+            ActiveDatabase.retire(context, prior.name, newName)
+            val receipt = JSONObject().put("format", 1).put("activatedDatabase", newName).put("tasks", expectedTasks)
+                .put("originalFiles", originals.size).put("readableRecords", readable).put("originalHashesUnchanged", true)
             ActiveDatabase.writeAtomic(AtomicFile(File(directory, "completed-$id.json")), receipt.toString().toByteArray(Charsets.UTF_8))
             fault("before-request-cleanup")
-            requestFile(context).delete() // Only the operation marker; all originals, seals, inputs and work copies remain.
+            verifyInputAndOriginals()
+            publication.verifyFiles(context)
+            requireBackup(ActiveDatabase.selectedName(context) == newName, "已验证的活动库未能读回，恢复计划已保留")
+            requestFile(context).delete() // Only the operation marker; originals, seals and inputs remain.
             requireBackup(!ActiveDatabase.rescuePending(context), "恢复完成凭据已写入，待恢复标记尚未清理")
             RescueResult(originals.size, readable, decoded.manifest.counts.getValue("tasks"), newName)
         } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (e: Exception) {
