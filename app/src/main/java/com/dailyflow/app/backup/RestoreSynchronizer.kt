@@ -14,7 +14,8 @@ import java.util.UUID
 /** Journal first, then RESTORE_PENDING in the same transaction as imported rows. */
 class RestoreSynchronizer(private val db: DailyFlowDatabase, private val directory: File,
     private val scheduler: ReminderScheduler, private val notifier: ReminderNotifier,
-    private val refreshWidgets: () -> Unit = {}, private val clock: Clock = Clock.systemDefaultZone()) {
+    private val refreshWidgets: () -> Unit = {}, private val clock: Clock = Clock.systemDefaultZone(),
+    private val queueWidgets: ((String)->Unit)? = null, private val widgetsNeeded: ()->Boolean = { true }) {
     init { requireBackup(directory.exists() || directory.mkdirs()) }
     suspend fun create(fullRestore: Boolean, oldAlarmOverride: ReminderAlarmEntity? = null, extraCancel: List<ReminderKey> = emptyList(), resumeAlarm: ReminderAlarmEntity? = null): ReminderAlarmEntity {
         val old = oldAlarmOverride ?: db.reminderDao().alarm(); requireBackup(old?.state != "RESTORE_PENDING", "上次恢复同步尚未完成，请先重试同步")
@@ -39,6 +40,12 @@ class RestoreSynchronizer(private val db: DailyFlowDatabase, private val directo
     suspend fun ready(): Boolean {
         val marker = db.reminderDao().alarm() ?: return true
         if (marker.state != "RESTORE_PENDING") return true
+        return try { finish(marker) }
+        catch(e:kotlinx.coroutines.CancellationException){throw e}
+        catch(e:Exception){try{SyncProgress.write(directory,marker.token,"FAILED")}catch(_:Exception){};throw e}
+    }
+    internal fun pendingState(marker:ReminderAlarmEntity?):String? = if(marker?.state=="RESTORE_PENDING")try{SyncProgress.read(directory,marker.token)}catch(_:Exception){"FAILED"} else null
+    private suspend fun finish(marker:ReminderAlarmEntity):Boolean {
         val parts = marker.token.split('.'); requireBackup(parts.size == 2 && parts[0].matches(Regex("[0-9a-f]{32}")) && parts[1].matches(Regex("[0-9a-f]{64}")), "恢复同步记录无效，已保留当前数据")
         val file = File(directory, "sync-${parts[0]}.json")
         requireBackup(file.isFile && file.length() <= BackupFormat.MAX_DATA && BackupFormat.sha(file) == parts[1], "恢复同步记录缺失或损坏，已保留当前数据")
@@ -57,10 +64,19 @@ class RestoreSynchronizer(private val db: DailyFlowDatabase, private val directo
             r.endArray(); requireBackup(!r.hasNext()); r.endObject(); requireBackup(r.peek() == JsonToken.END_DOCUMENT)
         }
         if (full) old?.let(scheduler::cancel)
-        refreshWidgets()
+        if(queueWidgets!=null && widgetsNeeded()) {
+            if(SyncProgress.read(directory,marker.token)!="COMPLETE") {
+                SyncProgress.write(directory,marker.token,"QUEUED")
+                queueWidgets.invoke(marker.token)
+                return false
+            }
+        } else refreshWidgets()
         // Only after idempotent side effects succeed may the durable marker disappear.
         if (!full && old != null) db.reminderDao().saveAlarm(old!!) else if (full && resume != null) db.reminderDao().saveAlarm(resume!!) else db.reminderDao().clearAlarm()
         file.delete() // An undeletable orphan is harmless; it is never replayed without its DB marker.
         return true
+    }
+    companion object {
+        fun acknowledgeWidgets(directory:File,token:String,success:Boolean) { SyncProgress.write(directory,token,if(success)"COMPLETE" else "FAILED") }
     }
 }

@@ -29,34 +29,43 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.collect
 
 internal val LocalOpenDataSettings = staticCompositionLocalOf<() -> Unit> { {} }
 data class BackupScreenState(val busy:Boolean=false,val phase:String="",val records:Long=0,val cancellable:Boolean=true,
     val preview:ImportPreview?=null,val currentCounts:Map<String,Long>?=null,val unreadable:Boolean=false,
     val receipt:BackupReceipt?=null,val result:ImportResult?=null,val error:String?=null,val message:String?=null,
-    val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false)
+    val snapshots:List<File> = emptyList(),val rescueRequested:Boolean=false,val syncOutcome:com.dailyflow.app.reminders.ReminderSyncOutcome?=null)
 
 class BackupViewModel(private val manager:BackupManager):ViewModel() {
     private val mutable=MutableStateFlow(BackupScreenState());val state:StateFlow<BackupScreenState> = mutable.asStateFlow()
     private var operation:Job?=null
+    private var syncObserver:Job?=null
+    private fun observeSynchronization(){
+        if(syncObserver?.isActive==true)return
+        syncObserver=viewModelScope.launch{
+            try{manager.synchronizationUpdates().collect{outcome->mutable.update{old->if(!old.busy&&old.syncOutcome!=null&&old.syncOutcome.generation!=outcome.generation)old.copy(syncOutcome=outcome,message=outcome.message,result=old.result?.copy(synchronizationPending=!outcome.completed,syncOutcome=outcome)) else old}}}
+            catch(e:CancellationException){throw e}catch(_:Exception){mutable.update{it.copy(error="同步状态读取失败，未确认完成")}}
+        }
+    }
     init { refreshRecent() }
     private fun refreshRecent(){viewModelScope.launch{val files=withContext(Dispatchers.IO){manager.recentSnapshots()};mutable.update{it.copy(snapshots=files)}}}
     private fun progress(p:BackupProgress){mutable.update{it.copy(phase=p.stage,records=p.records,cancellable=p.cancellable)}}
     private fun launch(block:suspend()->Unit){
-        val old=mutable.value;if(old.busy||!mutable.compareAndSet(old,old.copy(busy=true,error=null,message=null,receipt=null,result=null,phase="正在准备",cancellable=true)))return
+        val old=mutable.value;if(old.busy||!mutable.compareAndSet(old,old.copy(busy=true,error=null,message=null,receipt=null,result=null,syncOutcome=null,phase="正在准备",cancellable=true)))return
         operation=viewModelScope.launch{
             try{block()}catch(_:CancellationException){mutable.update{it.copy(message="操作已取消；如果数据已提交，后续启动会继续核对系统同步")}}
             catch(e:BackupFailure){mutable.update{it.copy(error=e.explanation)}}catch(_:Exception){mutable.update{it.copy(error="操作未能确认完成，请保留原文件并重试")}}
-            finally{mutable.update{it.copy(busy=false,cancellable=true)};refreshRecent()}
+            finally{mutable.update{it.copy(busy=false,cancellable=true)};refreshRecent();if(mutable.value.syncOutcome!=null)observeSynchronization()}
         }
     }
     fun preview(uri:Uri){if(mutable.value.busy)return;mutable.update{it.copy(preview=null,currentCounts=null,unreadable=false)};launch { val p=manager.preview(uri,::progress); val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="文件完整性与数据关联校验通过，请选择操作方式")}}}
     fun previewInternal(file:File)=launch {val p=manager.previewInternal(file,::progress);val counts=try{manager.liveCounts()}catch(e:CancellationException){throw e}catch(_:Exception){null};mutable.update{it.copy(preview=p,currentCounts=counts,unreadable=counts==null,message="内部快照校验通过")}}
     fun export(uri:Uri)=launch {val receipt=manager.export(uri,::progress);mutable.update{it.copy(receipt=receipt,message="备份已写入，目标文件读回校验通过")}}
-    fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,message=if(result.synchronizationPending)"数据已提交，提醒或小组件同步待重试" else "合并完成，现有冲突数据未被覆盖")}} }
-    fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,message=if(result.synchronizationPending)"数据已恢复，系统同步待重试" else "完整恢复完成，恢复前快照已验证并保留")}}}
+    fun merge() { val token=mutable.value.preview?.token?:return;launch {val result=manager.merge(token,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据合并已提交。"+(result.syncOutcome?.message ?: "系统同步待确认"))}} }
+    fun restore(confirmedTwice:Boolean){val token=mutable.value.preview?.token?:return;launch {val result=manager.restore(token,confirmedTwice,::progress);mutable.update{it.copy(result=result,syncOutcome=result.syncOutcome,message="数据库已恢复，恢复前快照已验证保留。"+(result.syncOutcome?.message ?: "系统同步待确认"))}}}
     fun requestRescue(confirmedTwice:Boolean,replaceFailed:Boolean=false){val token=mutable.value.preview?.token?:return;launch {manager.requestRescue(token,confirmedTwice,replaceFailed);mutable.update{it.copy(rescueRequested=true,message="救援计划已保存。关闭并重新打开应用后，先封存原库，再检查工作副本和恢复新库")}}}
-    fun retrySync()=launch{val ready=manager.retrySynchronization();mutable.update{it.copy(message=if(ready)"系统同步完成" else "同步仍未完成，数据和恢复记录均已保留")}}
+    fun retrySync()=launch{val outcome=manager.retrySynchronizationResult();mutable.update{it.copy(syncOutcome=outcome,message=outcome.message)}}
     fun cancel(){if(mutable.value.busy&&mutable.value.cancellable){mutable.update{it.copy(phase="正在取消")};operation?.cancel()}}
     class Factory(private val manager:BackupManager):ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST") override fun <T:ViewModel> create(modelClass:Class<T>):T=BackupViewModel(manager) as T
@@ -95,7 +104,8 @@ fun BackupPanel(state:BackupScreenState,model:BackupViewModel,onBack:()->Unit,re
         Button(onClick={export.launch("DailyFlow-0.7.0-${LocalDate.now()}.dfbackup")},enabled=!state.busy&&!state.rescueRequested&&!rescueMode,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupExport")){Text("立即备份")}
         OutlinedButton(onClick={pick.launch(arrayOf("application/octet-stream","application/zip","application/vnd.dailyflow.backup"))},enabled=!state.busy&&!state.rescueRequested,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("backupPick")){Text("从文件导入")}
         if(state.busy){LinearProgressIndicator(Modifier.fillMaxWidth());Text(state.phase,modifier=Modifier.testTag("backupProgress"));if(state.records>0)Text("已处理 ${state.records} 条记录");if(state.cancellable)TextButton(onClick=model::cancel){Text("取消操作")}}
-        state.error?.let{NoticeCard(it,error=true)};state.message?.let{NoticeCard(it)}
+        state.error?.let{NoticeCard(it,error=true)};state.message?.let{NoticeCard(it,error=(state.syncOutcome?.failed ?: 0)>0)}
+        state.syncOutcome?.let{Text("同步处理：已受理 ${it.accepted}，失败 ${it.failed}，待处理 ${it.pending}",modifier=Modifier.testTag("backupSyncOutcome"));if(!it.completed)OutlinedButton(onClick=model::retrySync,enabled=!state.busy,modifier=Modifier.testTag("backupSyncRetry")){Text("重试系统同步")}}
         state.receipt?.let{r->Text("文件大小：${r.bytes} 字节\n备份时间：${r.createdAt}\n数据记录：${r.records}\n完整性校验：通过",modifier=Modifier.testTag("backupReceipt"))}
         state.preview?.let{p->
             HorizontalDivider();SectionTitle("导入前预览")

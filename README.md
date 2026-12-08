@@ -1,5 +1,7 @@
 # DailyFlow 0.7.0-backup-restore
 
+当前是首轮C级审计后的audit-fix1整改候选，versionCode仍为8、Room仍为5。已修启动时忽略损坏WAL及同步结果误报的调用链，原开发交付与审计证据独立保留。本候选只有开发侧验证，不代表第二轮独立审计通过。见[整改边界](docs/audit-fix1.md)。
+
 完全本地Android每日清单，com.dailyflow.app，versionCode 8，Room v5。Kotlin、Compose、Room和Glance；无需登录或服务器，无INTERNET权限，不接云推送。
 
 本轮以第二轮独立审计通过的 0.6.0 audit-fix1 为基线。Phase 2H 增加本地备份、合并、完整恢复与损坏库封存救援；开发侧验证不等于独立验收。原312项测试源码和Schema1—5完整保留。操作及数据语义见 [备份与恢复](docs/phase2h-backup.md)。

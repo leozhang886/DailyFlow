@@ -10,6 +10,7 @@ object ActiveDatabase {
     private fun pointer(context: Context) = AtomicFile(File(context.filesDir, "active-data.json"))
     fun validName(name: String) = name == "dailyflow.db" || name.matches(Regex("dailyflow-restored-[0-9a-f]{32}\\.db"))
     private fun verifyHeader(context: Context, name: String) {
+        requireBackup(!DatabaseOpenSafety.blocked(context,name),DatabaseOpenSafety.MESSAGE)
         val database = context.getDatabasePath(name)
         if (database.isFile) {
             val header = ByteArray(16); val size = database.inputStream().use { it.read(header) }

@@ -7,6 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.dailyflow.app.data.DailyFlowDatabase
 import com.dailyflow.app.reminders.ReminderEngine
 import com.dailyflow.app.reminders.snapshot
+import com.dailyflow.app.reminders.ReminderSyncOutcome
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -16,6 +17,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.*
 
 interface BackupDocuments {
     fun read(uri: Uri): InputStream
@@ -29,7 +31,7 @@ data class BackupProgress(val stage: String, val records: Long = 0, val cancella
 data class BackupReceipt(val bytes: Long, val createdAt: String, val records: Long, val sha256: String)
 data class ImportPreview(val token: String, val manifest: BackupManifest, val bytes: Long, val sha256: String)
 data class ImportResult(val added: Long, val existing: Long, val conflicts: Long, val skipped: Long, val failed: Long = 0,
-    val conflictGroups: Long = 0, val explanations: List<String> = emptyList(), val safetyLedgerRetained: Long = 0, val synchronizationPending: Boolean = false)
+    val conflictGroups: Long = 0, val explanations: List<String> = emptyList(), val safetyLedgerRetained: Long = 0, val synchronizationPending: Boolean = false, val syncOutcome:ReminderSyncOutcome?=null)
 internal data class PreparedImport(val preview: ImportPreview, val archive: File, val unpacked: UnpackedBackup, val stage: DailyFlowDatabase, val databaseName: String)
 
 /** App-scoped operation mutex plus the existing reminder coordinator protect every commit. */
@@ -79,11 +81,15 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
         val sql = liveDatabase().openHelper.readableDatabase; BackupSchema.checkDatabase(sql)
         BackupSchema.tables.associate { table -> table.name to sql.query("SELECT count(*) FROM `${table.name}`").use { it.moveToFirst(); it.getLong(0) } }
     } } }
-    suspend fun retrySynchronization(): Boolean = operation { engine().reconcile(); liveDatabase().reminderDao().alarm()?.state != "RESTORE_PENDING" }
+    suspend fun retrySynchronizationResult():ReminderSyncOutcome = operation { engine().retrySynchronizationReport(synchronizer()::pendingState) }
+    fun synchronizationUpdates():Flow<ReminderSyncOutcome> = flow {
+        emitAll(liveDatabase().reminderDao().observeAlarm().map{engine().retrySynchronizationReport(synchronizer()::pendingState,performRetry=false)})
+    }
+    suspend fun retrySynchronization(): Boolean = retrySynchronizationResult().completed
     suspend fun requestRescue(token: String, confirmedTwice: Boolean, replaceFailed: Boolean = false) = operation {
         requireBackup(confirmedTwice, "救援恢复需要二次确认"); val p = current(token)
         val coordinator = try { engine() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-        if (coordinator != null && !ActiveDatabase.rescuePending(context)) coordinator.exclusive { DamageRescue.queue(context, p.archive, p.preview, replaceFailed) }
+        if (coordinator != null && !ActiveDatabase.rescuePending(context) && !DatabaseOpenSafety.currentBlocked(context)) coordinator.exclusive { DamageRescue.queue(context, p.archive, p.preview, replaceFailed) }
         else DamageRescue.queue(context, p.archive, p.preview, replaceFailed)
     }
     suspend fun preview(uri: Uri, progress: (BackupProgress) -> Unit = {}): ImportPreview = operation {
@@ -179,8 +185,9 @@ class BackupManager(private val context: Context, private val liveDatabase: () -
     }
     private suspend fun finishCommitted(result: ImportResult, progress: (BackupProgress) -> Unit): ImportResult {
         return try {
-            progress(BackupProgress("数据已提交，正在同步提醒与小组件", cancellable = false)); fault("after-commit"); engine().reconcile()
-            result.copy(synchronizationPending = liveDatabase().reminderDao().alarm()?.state in setOf("RESTORE_PENDING", "ERROR", "NOTIFY_ERROR"))
+            progress(BackupProgress("数据已提交，正在同步提醒与小组件", cancellable = false)); fault("after-commit")
+            val outcome=engine().retrySynchronizationReport(synchronizer()::pendingState)
+            result.copy(synchronizationPending = !outcome.completed,syncOutcome=outcome)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { result.copy(synchronizationPending = true) }
     }

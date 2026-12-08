@@ -56,11 +56,14 @@ object DamageRescue {
     }
     suspend fun perform(context: Context, coldStart: Boolean, progress: (String) -> Unit = {}, freeBytes: () -> Long = { BackupDiskSpace.available(context) }, fault: (String) -> Unit = {}): RescueResult = withContext(Dispatchers.IO) {
         requireBackup(coldStart, "请完全关闭后重新打开应用；当前进程仍持有数据库，不进行原件操作")
+        val leases=mutableListOf<DatabaseLease>()
         try {
             val directory = root(context); val request = readRequest(context); val id = request.getString("id"); requireBackup(id.matches(Regex("[0-9a-f]{32}")))
             val archiveName = request.getString("archive"); requireBackup(archiveName == "incoming-$id.dfbackup")
             val archive = File(directory, archiveName); requireBackup(archive.isFile && BackupFormat.sha(archive) == request.getString("sha256"), "救援备份已损坏，原库保持不变")
             val names = (0 until request.getJSONArray("sourceNames").length()).map { request.getJSONArray("sourceNames").getString(it) }; requireBackup(names.isNotEmpty() && names.all(ActiveDatabase::validName))
+            requireBackup(names.distinct()==names)
+            names.sorted().forEach{leases.add(DatabaseLease.acquire(context,it))}
             val originals = names.flatMap { name -> listOf("", "-wal", "-shm", "-journal").map { File(context.getDatabasePath(name).path + it) }.filter { it.isFile } }
             requireBackup(originals.isNotEmpty()); val originalHashes = originals.associate { it.absolutePath to BackupFormat.sha(it) }
             val totalBytes = originals.sumOf { it.length() }; requireBackup(totalBytes >= 0 && totalBytes < Long.MAX_VALUE / 3 && freeBytes() >= totalBytes * 2 + 96L * 1024 * 1024, "空间不足，原件未被覆盖，救援已停止")
@@ -75,6 +78,7 @@ object DamageRescue {
                 request.put("sealed", true); ActiveDatabase.writeAtomic(requestFile(context), request.toString().toByteArray(Charsets.UTF_8))
             }
             val seal = JSONObject(File(sealed, "sealed-manifest.json").readText(Charsets.UTF_8)).getJSONArray("files")
+            requireBackup((0 until seal.length()).map{seal.getJSONObject(it).getString("name")}.toSet()==originals.map{it.name}.toSet() && seal.length()==originals.size,"封存文件集合不完整，未继续恢复")
             for (i in 0 until seal.length()) { val entry = seal.getJSONObject(i); val name = entry.getString("name"); requireBackup(name in originals.map { it.name }); requireBackup(BackupFormat.sha(File(sealed, name)) == entry.getString("sha256") && originalHashes[originals.single { it.name == name }.absolutePath] == entry.getString("sha256"), "原件或封存副本发生变化，已停止") }
             val work = File(directory, "work-${uuid()}").apply { requireBackup(mkdirs()) }
             for (i in 0 until seal.length()) { val name = seal.getJSONObject(i).getString("name"); copyFile(File(sealed, name), File(work, name)) }
@@ -117,6 +121,8 @@ object DamageRescue {
             originalHashes.forEach { (path, hash) -> requireBackup(File(path).isFile && BackupFormat.sha(File(path)) == hash, "原件发生变化，已停止切换") }
             progress("新库已验证，正在切换活动库；原件继续保留")
             fault("before-activation")
+            val currentFiles=names.flatMap{name->listOf("","-wal","-shm","-journal").map{File(context.getDatabasePath(name).path+it)}.filter{it.isFile}}.map{it.absolutePath}.toSet()
+            requireBackup(currentFiles==originalHashes.keys,"原件文件集合发生变化，未切换数据库")
             originalHashes.forEach { (path, hash) -> requireBackup(File(path).isFile && BackupFormat.sha(File(path)) == hash, "原件发生变化，已停止切换") }
             ActiveDatabase.activate(context, newName); fault("after-activation")
             val receipt = JSONObject().put("format", 1).put("activatedDatabase", newName).put("tasks", decoded.manifest.counts.getValue("tasks")).put("originalFiles", originals.size).put("readableRecords", readable).put("originalHashesUnchanged", true)
@@ -124,6 +130,7 @@ object DamageRescue {
             requestFile(context).delete() // Only the operation marker; all originals, seals, inputs and work copies remain.
             RescueResult(originals.size, readable, decoded.manifest.counts.getValue("tasks"), newName)
         } catch (e: BackupFailure) { throw e } catch (e: CancellationException) { throw e } catch (_: Exception) { throw BackupFailure("救援未能验证完成，原件与封存资料已保留；未以空库替代") }
+        finally { leases.asReversed().forEach{it.close()} }
     }
     private data class Inspection(val summary: JSONObject, val guards: File?, val alarm: ReminderAlarmEntity?)
     private fun inspectCopy(database: File, directory: File): Inspection {

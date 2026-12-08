@@ -17,6 +17,8 @@ import com.dailyflow.app.ui.PlanningViewModel
 import com.dailyflow.app.backup.ActiveDatabase
 import com.dailyflow.app.backup.BackupFailure
 import com.dailyflow.app.ui.ColdRescueScreen
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 
 class MainActivity : ComponentActivity() {
     private var recoveryMode = false
@@ -37,16 +39,19 @@ class MainActivity : ComponentActivity() {
         model = ViewModelProvider(this, DailyViewModel.Factory(repository))[DailyViewModel::class.java]
         planner=ViewModelProvider(this,PlanningViewModel.Factory(repository))[PlanningViewModel::class.java]
         if (savedInstanceState == null || intent.action == ReminderIntents.OPEN) handleWidgetIntent(intent)
-        setContent { FlowTheme { DailyFlowApp(model,planner) } }
+        setContent {
+            val issue by app.databaseIssue.collectAsState()
+            FlowTheme { if(issue!=null) ColdRescueScreen(app,!app.databaseWasInitialized,issue,{recreate()},{finishAndRemoveTask()}) else DailyFlowApp(model,planner) }
+        }
     }
     override fun onResume() {
         super.onResume()
-        if (recoveryMode || ActiveDatabase.rescuePending(this)) return
+        if (recoveryMode || ActiveDatabase.rescuePending(this) || (application as DailyFlowApplication).databaseIssue.value!=null) return
         reminderRefresh = lifecycleScope.launch { runCatching { (application as DailyFlowApplication).reminders.refresh() } }
     }
     override fun onPause() { reminderRefresh?.cancel(); super.onPause() }
     override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent); setIntent(intent); if (!recoveryMode) handleWidgetIntent(intent)
+        super.onNewIntent(intent); setIntent(intent); if (!recoveryMode && (application as DailyFlowApplication).databaseIssue.value==null) handleWidgetIntent(intent)
     }
     private fun handleWidgetIntent(intent: Intent) {
         if(intent.data?.scheme=="dailyflow" && !planner.canNavigateAway())return

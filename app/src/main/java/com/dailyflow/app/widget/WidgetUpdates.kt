@@ -13,6 +13,12 @@ object WidgetUpdates {
     const val REFRESH_WORK = "dailyflow-widget-refresh"
     const val PERIODIC_WORK = "dailyflow-widget-periodic"
     const val MIDNIGHT = "com.dailyflow.app.WIDGET_MIDNIGHT"
+    const val RESTORE_TOKEN = "dailyflow.restore.token"
+    fun requestRestore(context:Context,token:String) {
+        require(token.matches(Regex("[0-9a-f]{32}\\.[0-9a-f]{64}")))
+        WorkManager.getInstance(context).enqueueUniqueWork("dailyflow-restore-widget-${token.substringBefore('.')}",ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<WidgetRefreshWorker>().setInputData(workDataOf(RESTORE_TOKEN to token)).build())
+    }
     fun hasWidgets(context: Context): Boolean = AppWidgetManager.getInstance(context)
         .getAppWidgetIds(ComponentName(context, DailyTaskWidgetReceiver::class.java)).isNotEmpty()
     fun request(context: Context) {
@@ -53,9 +59,21 @@ object WidgetUpdates {
 }
 class WidgetRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
-        WidgetUpdates.refreshAll(applicationContext); Result.success()
+        WidgetUpdates.refreshAll(applicationContext)
+        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->
+            com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(applicationContext.filesDir,"backup-sync"),token,true)
+            (applicationContext as com.dailyflow.app.DailyFlowApplication).reminders.refresh()
+        }
+        Result.success()
     } catch (e: CancellationException) { throw e }
-    catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
+    catch (_: Exception) {
+        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->runCatching{
+            com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(applicationContext.filesDir,"backup-sync"),token,false)
+            val app=applicationContext as com.dailyflow.app.DailyFlowApplication
+            app.reminders.engine.exclusive {val current=app.database.reminderDao().alarm();if(current?.state=="RESTORE_PENDING"&&current.token==token)app.database.reminderDao().saveAlarm(current.copy(detail="桌面刷新失败，等待重试"))}
+        }}
+        if (runAttemptCount < 3) Result.retry() else Result.failure()
+    }
 }
 class WidgetClockReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

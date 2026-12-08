@@ -47,6 +47,51 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
         catch (_: Exception) { persistFailure(current, "ERROR", "提醒处理失败，将自动重试") }
     }
     }
+    /** Reconcile and inspect the durable result under the same coordinator lock. */
+    suspend fun retrySynchronizationReport(syncProgress: (ReminderAlarmEntity?) -> String? = { null }, performRetry:Boolean=true): ReminderSyncOutcome = withContext(Dispatchers.IO) { mutex.withLock {
+        if (!accessAllowed()) return@withLock ReminderSyncOutcome(ReminderSyncStatus.FAILED,failed=1,message="数据库已进入安全阻断，未执行提醒同步")
+        try {
+            val before=dao.alarm();val initial=snapshot()
+            val attempted=if(performRetry && before!=null && before.state!="RESTORE_PENDING")initial.due(clock.instant(),zone(),before.date,before.dueAt).map{it.key}.toSet() else emptySet()
+            if(performRetry)safeReconcile()
+            val alarm=dao.alarm();val state=snapshot();val deliveries=state.deliveries.associateBy{ReminderKey(it.taskId,it.date)}
+            var accepted=attempted.count{deliveries[it]?.status=="DELIVERED"}
+            var failed=attempted.count{deliveries[it]?.status=="FAILED"}
+            var pending=attempted.count{deliveries[it]?.status=="CLAIMED"}
+            var reason=""
+            val phase=syncProgress(alarm)
+            when(alarm?.state) {
+                "EXACT","INEXACT" -> accepted++
+                "PLANNED" -> { pending++;reason="调度尚未确认，等待执行" }
+                "RESTORE_PENDING" -> {
+                    if(phase=="QUEUED"){accepted++;pending++;reason="桌面刷新已排队，等待系统执行"}
+                    else {failed++;reason="恢复同步未完成，记录与数据已保留"}
+                }
+                "ERROR" -> {failed++;reason="系统调度失败，请重试"}
+                "NOTIFY_ERROR" -> {if(failed==0)failed++;reason="部分通知处理失败，请重试"}
+                "NOTIFICATIONS_BLOCKED" -> {failed++;reason="通知或渠道未授权，调度未完成"}
+                null -> if(state.hasEnabled){failed++;reason="缺少可确认的持久调度结果"} else if(before!=null)accepted++
+                else -> {failed++;reason="调度状态无法确认"}
+            }
+            val status=when {
+                failed>0 && (accepted>0 || pending>0) -> ReminderSyncStatus.PARTIAL
+                failed>0 -> ReminderSyncStatus.FAILED
+                pending>0 -> ReminderSyncStatus.QUEUED
+                alarm==null && accepted>0 -> ReminderSyncStatus.SYNCHRONIZED
+                accepted>0 -> ReminderSyncStatus.ACCEPTED
+                else -> ReminderSyncStatus.NOT_NEEDED
+            }
+            val message=when(status){
+                ReminderSyncStatus.SYNCHRONIZED -> "已清理失效调度，无需投递新提醒"
+                ReminderSyncStatus.ACCEPTED -> "系统已接受调度请求；不代表通知已送达"
+                ReminderSyncStatus.NOT_NEEDED -> "无需同步提醒"
+                else -> reason.ifBlank{"同步尚未完成"}
+            }
+            ReminderSyncOutcome(status,accepted,failed,pending,message,"${alarm?.token}:${alarm?.state}:$phase")
+        }catch(e:CancellationException){throw e}
+        catch(_:Exception){ReminderSyncOutcome(ReminderSyncStatus.FAILED,failed=1,message="无法确认持久同步结果，未报告完成；请保留数据并重试")}
+    } }
+
     private suspend fun safeReconcile() {
         try {
             var current = dao.alarm()
