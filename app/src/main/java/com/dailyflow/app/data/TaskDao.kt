@@ -23,6 +23,10 @@ ORDER BY t.sortOrder,t.createdAt,t.id
 
 @Dao
 interface TaskDao {
+    @Query("SELECT * FROM tasks ORDER BY sortOrder,createdAt,id") suspend fun tasksForOrdering(): List<TaskEntity>
+    @Query("SELECT MAX(sortOrder) FROM tasks") suspend fun maximumSortOrder(): Long?
+    @Query("UPDATE tasks SET sortOrder=:position WHERE id=:id AND sortOrder!=:position")
+    suspend fun updateSortOrder(id: String, position: Long): Int
     @Query("SELECT (SELECT COUNT(*) FROM tasks)+(SELECT COUNT(*) FROM recurrence_rules)+(SELECT COUNT(*) FROM recurrence_versions)+(SELECT COUNT(*) FROM task_day_states)+(SELECT COUNT(*) FROM task_exceptions)") fun observePlanningSignal(): Flow<Int>
     @Query("SELECT t.* FROM tasks t INNER JOIN recurrence_rules r ON r.taskId=t.id ORDER BY t.createdAt,t.id") suspend fun allSeries(): List<TaskEntity>
     @Query("SELECT * FROM recurrence_versions WHERE taskId=:id AND effectiveFrom<=:date ORDER BY effectiveFrom DESC LIMIT 1") suspend fun version(id: String,date: LocalDate): RecurrenceVersionEntity?

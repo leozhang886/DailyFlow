@@ -16,7 +16,7 @@ import com.dailyflow.app.domain.*
 import java.time.LocalDate
 import java.time.DayOfWeek
 
-fun priorityLabel(value: Priority) = when(value) { Priority.NORMAL -> "普通"; Priority.LOW -> "低"; Priority.MEDIUM -> "中"; Priority.HIGH -> "高" }
+fun priorityLabel(value: Priority) = when(value.organizedPriority()) { Priority.HIGH -> "高优先级"; Priority.LOW -> "低优先级"; else -> "普通" }
 fun timeLabel(minute: Int?) = minute?.let { "%02d:%02d".format(it / 60, it % 60) } ?: "全天"
 fun weekdayLabel(day: DayOfWeek) = "周" + listOf("一","二","三","四","五","六","日")[day.value - 1]
 fun ruleLabel(rule: RecurrenceRule?): String = when (rule?.frequency) {

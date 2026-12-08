@@ -4,6 +4,9 @@ import java.time.LocalDate
 import kotlinx.coroutines.flow.Flow
 
 interface TaskRepository {
+    /** Swap two global task positions only when both persisted snapshot positions still match. */
+    suspend fun moveTask(taskId: String, neighbourId: String, expectedOrder: Long, expectedNeighbourOrder: Long): Boolean =
+        throw UnsupportedOperationException("Task ordering unavailable")
     fun observeSeries(): Flow<List<SeriesSummary>> = kotlinx.coroutines.flow.flowOf(emptyList())
     fun observeExceptions(taskId: String): Flow<List<TaskException>> = kotlinx.coroutines.flow.flowOf(emptyList())
     fun observeHistory(from: LocalDate, to: LocalDate): Flow<List<TaskOccurrence>> = kotlinx.coroutines.flow.flowOf(emptyList())

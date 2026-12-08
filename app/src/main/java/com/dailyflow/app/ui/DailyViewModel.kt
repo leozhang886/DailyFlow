@@ -14,13 +14,22 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
-data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null, val loading: Boolean = false, val readFailed: Boolean = false)
+data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null,
+    val loading: Boolean = false, val readFailed: Boolean = false, val options: TaskListOptions = TaskListOptions(), val ordering: Boolean = false) {
+    val visibleTasks: List<TaskOccurrence> get() = organizeTasks(tasks, options)
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = Clock.systemDefaultZone(), private val saved: SavedStateHandle = SavedStateHandle()) : ViewModel() {
     private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
     private val actionError = MutableStateFlow<String?>(null)
     private val refresh = MutableStateFlow(0)
+    private val options = MutableStateFlow(TaskListOptions(
+        query = saved.get<String>("listQuery").orEmpty().take(4000),
+        completion = runCatching { CompletionFilter.valueOf(saved.get<String>("listCompletion").orEmpty()) }.getOrDefault(CompletionFilter.ALL),
+        priority = runCatching { Priority.valueOf(saved.get<String>("listPriority").orEmpty()).organizedPriority() }.getOrNull(),
+        sort = runCatching { TaskSort.valueOf(saved.get<String>("listSort").orEmpty()) }.getOrDefault(TaskSort.MANUAL)))
+    private val ordering = MutableStateFlow(false)
     private val restoredEditor = DraftStateCodec.decodeEditor(saved["editorDraft"])
     private val mutableInteraction = MutableStateFlow(restoredEditor?.let { TaskInteractionState(page=TaskPage.EDITOR,editor=it,message="已恢复未保存的任务草稿") } ?: TaskInteractionState())
     val interaction: StateFlow<TaskInteractionState> = mutableInteraction.asStateFlow()
@@ -31,7 +40,8 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             .onStart { emit(DayUiState(date, loading = true)) }
             .catch { emit(DayUiState(date, error = "无法读取本地任务", readFailed = true)) }
     }
-    val state: StateFlow<DayUiState> = combine(dayData, actionError) { data, error -> data.copy(error = error ?: data.error) }
+    val state: StateFlow<DayUiState> = combine(dayData, actionError, options, ordering) { data, error, selection, busy ->
+        data.copy(error = error ?: data.error, options = selection, ordering = busy) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value))
 
     init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
@@ -41,6 +51,32 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     fun nextDay() = selectDate(selected.value.plusDays(1))
     fun dismissActionError() { actionError.value = null }
     fun retryDay() { actionError.value = null; refresh.value += 1 }
+    private fun setOptions(value: TaskListOptions) {
+        options.value = value
+        saved["listQuery"] = value.query; saved["listCompletion"] = value.completion.name
+        saved["listPriority"] = value.priority?.name; saved["listSort"] = value.sort.name
+    }
+    fun setSearchQuery(value: String) = setOptions(options.value.copy(query = value.take(4000)))
+    fun setCompletionFilter(value: CompletionFilter) = setOptions(options.value.copy(completion = value))
+    fun setPriorityFilter(value: Priority?) = setOptions(options.value.copy(priority = value?.organizedPriority()))
+    fun setSort(value: TaskSort) = setOptions(options.value.copy(sort = value))
+    fun clearListCriteria() = setOptions(TaskListOptions(sort = options.value.sort))
+    fun moveTask(task: TaskOccurrence, neighbour: TaskOccurrence) {
+        if (ordering.value || interaction.value.busy || options.value.sort != TaskSort.MANUAL || options.value.hasCriteria ||
+            state.value.loading || state.value.readFailed || task.date != selected.value || neighbour.date != selected.value) return
+        ordering.value = true
+        viewModelScope.launch {
+            try {
+                val moved = repository.moveTask(task.taskId, neighbour.taskId, task.sortOrder, neighbour.sortOrder)
+                if (moved) {
+                    actionError.value = null
+                    mutableInteraction.value = interaction.value.copy(message = "已保存全局顺序，其他日期的同一任务也会沿用")
+                } else actionError.value = "任务已变化，请重新选择排序位置"
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { actionError.value = "顺序未保存或已变化，请刷新后重试" }
+            finally { ordering.value = false }
+        }
+    }
     fun clearMessage() { mutableInteraction.value = interaction.value.copy(message = null) }
     fun openDetails(task: TaskOccurrence) {
         if (interaction.value.busy) return

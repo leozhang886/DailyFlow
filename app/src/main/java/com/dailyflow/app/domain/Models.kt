@@ -51,6 +51,8 @@ data class TaskOccurrence(
     val priority: Priority = Priority.NORMAL,
     val recurrence: RecurrenceRule? = null,
     val stateRevision: Long = 0,
+    val sortOrder: Long = 0,
+    val createdAt: Long = 0,
 )
 
 /** UI write model. Time is display-only in 2C, not an alarm. */

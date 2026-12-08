@@ -17,7 +17,8 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
         .map { row -> TaskOccurrence(row.task.id,date,row.titleOverride?:row.task.title,row.noteOverride?:row.task.note,
             row.dayCompleted?:false,row.rule!=null,row.exceptionId!=null,
             if(row.timeOverridden==true)row.scheduledMinuteOverride else row.task.scheduledMinute,
-            row.priorityOverride?:row.task.priority,row.rule?.toDomain(),row.task.stateRevision) }
+            row.priorityOverride?:row.task.priority,row.rule?.toDomain(),row.task.stateRevision,
+            row.task.sortOrder,row.task.createdAt) }
     override fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>> = dao.observeDayCandidates(date).map { resolveDay(it,date) }.distinctUntilChanged()
     override fun observeSeries(): Flow<List<SeriesSummary>> = dao.observePlanningSignal().map {
         database.withTransaction { dao.allSeries().map { task -> SeriesSummary(task.id,task.title,task.startDate,
@@ -73,12 +74,37 @@ class RoomTaskRepository(private val database: DailyFlowDatabase, private val cl
         val id = UUID.randomUUID().toString()
         database.withTransaction {
             val now = clock.millis()
+            val highest = dao.maximumSortOrder()
+            val position = if (highest == Long.MAX_VALUE) {
+                val existing = dao.tasksForOrdering()
+                existing.forEachIndexed { index, row -> if (row.sortOrder != index.toLong()) dao.updateSortOrder(row.id, index.toLong()) }
+                existing.size.toLong()
+            } else highest?.plus(1) ?: 0L
             dao.insertTask(TaskEntity(id, draft.title.trim(), draft.note, draft.date, createdAt = now, updatedAt = now,
-                scheduledMinute = draft.scheduledMinute, priority = draft.priority))
+                scheduledMinute = draft.scheduledMinute, priority = draft.priority, sortOrder = position))
             draft.rule?.let { dao.insertRule(RecurrenceRuleEntity.from(id, it)) }
         }
         return id
     }
+
+    override suspend fun moveTask(taskId: String, neighbourId: String, expectedOrder: Long, expectedNeighbourOrder: Long): Boolean =
+        database.withTransaction {
+            if (taskId == neighbourId) return@withTransaction false
+            val task = dao.task(taskId) ?: return@withTransaction false
+            val neighbour = dao.task(neighbourId) ?: return@withTransaction false
+            require(task.sortOrder == expectedOrder && neighbour.sortOrder == expectedNeighbourOrder) { "顺序已变化，请刷新后重试" }
+            if (task.sortOrder != neighbour.sortOrder) {
+                dao.updateSortOrder(task.id, neighbour.sortOrder)
+                dao.updateSortOrder(neighbour.id, task.sortOrder)
+            } else {
+                // Historical tasks may all have position zero. Resolve ties once without changing any other column.
+                val rows = dao.tasksForOrdering().toMutableList()
+                val a = rows.indexOfFirst { it.id == taskId }; val b = rows.indexOfFirst { it.id == neighbourId }
+                java.util.Collections.swap(rows, a, b)
+                rows.forEachIndexed { index, row -> if (row.sortOrder != index.toLong()) dao.updateSortOrder(row.id, index.toLong()) }
+            }
+            true
+        }
 
     override suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = database.withTransaction {
         val task = dao.task(taskId) ?: return@withTransaction null

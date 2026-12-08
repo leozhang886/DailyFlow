@@ -101,7 +101,10 @@ internal fun ActionDock(primary:String,primaryTag:String,enabled:Boolean,onPrima
 
 @Composable
 private fun DayList(day:DayUiState,pending:Set<String>,model:DailyViewModel,calendar:()->Unit){
-    val unfinished=day.tasks.filterNot{it.completed};val completed=day.tasks.filter{it.completed}
+    val visible=day.visibleTasks
+    val unfinished=visible.filterNot{it.completed};val completed=visible.filter{it.completed}
+    var reordering by rememberSaveable { mutableStateOf(false) }
+    val canReorder=reordering&&day.options.sort==TaskSort.MANUAL&&!day.options.hasCriteria
     LazyColumn(Modifier.fillMaxSize().testTag("dailyList"),contentPadding=PaddingValues(start=20.dp,end=20.dp,bottom=104.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         item("date"){
             Surface(shape=MaterialTheme.shapes.large,color=MaterialTheme.colorScheme.surface){Column(Modifier.fillMaxWidth().padding(12.dp)){
@@ -118,12 +121,21 @@ private fun DayList(day:DayUiState,pending:Set<String>,model:DailyViewModel,cale
                 }
             }}
         }
+        item("organize"){TaskOrganizationControls(day,model,reordering){reordering=it}}
+        if(canReorder)item("globalOrderNotice"){NoticeCard("全局顺序：在同一完成分组内上移或下移；其他日期的同一任务也会沿用。",action={TextButton(onClick={reordering=false}){Text("结束调整")}})}
         day.error?.let{error->item("error"){NoticeCard(error,error=true,action={
             if(day.readFailed)TextButton(onClick=model::retryDay){Text("重试加载")}else TextButton(onClick=model::dismissActionError){Text("关闭提示")}
         })}}
         when{
             day.loading->item("loading"){Column(Modifier.padding(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){LinearProgressIndicator(Modifier.fillMaxWidth());Text("正在读取任务…",color=MaterialTheme.colorScheme.onSurfaceVariant)}}
             day.readFailed->item("failed"){Text("暂时无法加载任务，请重试加载。",Modifier.padding(vertical=24.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)}
+            visible.isEmpty()&&day.options.hasCriteria->item("noMatches"){
+                Column(Modifier.fillMaxWidth().padding(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                    Text("没有匹配的任务",style=MaterialTheme.typography.titleMedium)
+                    Text("只搜索当前日期的可见任务；可更换日期或清除条件。",color=MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedButton(onClick=model::clearListCriteria,modifier=Modifier.heightIn(min=48.dp).testTag("clearListCriteria")){Text("清除搜索和筛选")}
+                }
+            }
             day.tasks.isEmpty()->item("empty"){
                 Column(Modifier.fillMaxWidth().padding(vertical=32.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                     Icon(FlowIcons.Calendar,null,Modifier.size(44.dp),tint=MaterialTheme.colorScheme.primary)
@@ -134,13 +146,13 @@ private fun DayList(day:DayUiState,pending:Set<String>,model:DailyViewModel,cale
             }
             else->{
                 item("progress"){Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(if(unfinished.isEmpty())"这一天的任务都完成了" else "还剩 "+unfinished.size+" 项",style=MaterialTheme.typography.titleMedium);Text(completed.size.toString()+" / "+day.tasks.size,style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)}
-                    LinearProgressIndicator(progress={completed.size.toFloat()/day.tasks.size},modifier=Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(if(day.options.hasCriteria)"匹配 "+visible.size+" 项" else if(unfinished.isEmpty())"这一天的任务都完成了" else "还剩 "+unfinished.size+" 项",style=MaterialTheme.typography.titleMedium);Text(day.tasks.count{it.completed}.toString()+" / "+day.tasks.size,style=MaterialTheme.typography.labelLarge,color=MaterialTheme.colorScheme.primary)}
+                    LinearProgressIndicator(progress={day.tasks.count{it.completed}.toFloat()/day.tasks.size},modifier=Modifier.fillMaxWidth())
                 }}
                 if(unfinished.isNotEmpty())item("pendingHeader"){SectionTitle("待完成 · "+unfinished.size)}
-                items(unfinished,key={it.taskId+":"+it.date}){TaskCard(it,it.taskId+":"+it.date in pending,{model.openDetails(it)}){done->model.setCompleted(it,done)}}
+                items(unfinished,key={it.taskId+":"+it.date}){task->OrganizedTaskCard(task,unfinished,canReorder,day.ordering,pending,model)}
                 if(completed.isNotEmpty())item("doneHeader"){SectionTitle("已完成 · "+completed.size,"点击勾选框可撤销完成")}
-                items(completed,key={it.taskId+":"+it.date}){TaskCard(it,it.taskId+":"+it.date in pending,{model.openDetails(it)}){done->model.setCompleted(it,done)}}
+                items(completed,key={it.taskId+":"+it.date}){task->OrganizedTaskCard(task,completed,canReorder,day.ordering,pending,model)}
             }
         }
     }
@@ -162,7 +174,7 @@ internal fun TaskCard(task:TaskOccurrence,pending:Boolean,onOpen:()->Unit,onComp
                     textDecoration=if(task.completed)TextDecoration.LineThrough else TextDecoration.None)
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
                     StatusPill(timeLabel(task.scheduledMinute))
-                    if(task.priority!=Priority.NORMAL)StatusPill(priorityLabel(task.priority)+"优先级",error=task.priority==Priority.HIGH)
+                    StatusPill(priorityLabel(task.priority),error=task.priority==Priority.HIGH)
                     if(task.recurring)StatusPill("重复",emphasis=true)
                     if(task.overridden)StatusPill("仅此日")
                 }
@@ -216,7 +228,7 @@ private fun TaskEditor(editor:EditorState,ui:TaskInteractionState,model:DailyVie
         if(editor.dateLocked)Text("此页修改内容；间隔、周几及结束日期请到重复管理修改。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedButton(onClick={timePicker=true},enabled=!ui.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("editorTime")){Text("时间："+timeLabel(draft.scheduledMinute))}
         SectionTitle("优先级")
-        FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){Priority.entries.forEach{p->FilterChip(selected=draft.priority==p,onClick={model.setPriority(p)},enabled=!ui.busy,label={Text(priorityLabel(p))},modifier=Modifier.heightIn(min=48.dp).testTag("priority_"+p.name))}}
+        FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){selectablePriorities.forEach{p->FilterChip(selected=draft.priority.organizedPriority()==p,onClick={model.setPriority(p)},enabled=!ui.busy,label={Text(priorityLabel(p))},modifier=Modifier.heightIn(min=48.dp).testTag("priority_"+p.name))}}
         SectionTitle("重复安排")
         if(editor.taskId==null){
             FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf(null,Frequency.DAILY,Frequency.WEEKLY).forEach{mode->FilterChip(selected=draft.rule?.frequency==mode,onClick={model.setNewRepeat(mode)},enabled=!ui.busy,

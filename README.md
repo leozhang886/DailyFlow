@@ -1,28 +1,34 @@
-# DailyFlow
+# DailyFlow 0.5.0-task-organize
 
-纯本地 Android 每日清单，Kotlin + Jetpack Compose / Material 3 + Room + MVVM / Repository + Flow / Coroutines。Glance 桌面小组件可以直接完成和撤销今日任务，写入与 App 相同的数据库。
+完全本地 Android 每日清单。包名 com.dailyflow.app，versionCode 6。Kotlin、Compose Material 3、Room、Glance；无需登录或服务器，无 INTERNET 权限。
 
-当前版本 0.4.0-ui-polish（versionCode 5），Phase 2E UI 与交互优化。统一明暗主题、每日任务分组和进度、固定底部保存、输入错误定位、历史详情返回、紧凑日历及小组件大字体布局。任务、重复规则版本、单日例外、历史和系统保存状态草稿继续保留；schema v4、包名与 Debug 签名不变。
+## Phase 2F
 
-实际测试与构建结果见 [Phase 2E 报告](docs/phase2e-report.md)。原有 156 项测试源码保持原样；新增测试不替代设备兼容性验收。模拟器启动尝试未成功，未连接用户手机，不能宣称澎湃OS或真实启动器验证通过。主机原生绘制图若存在均单独标明来源。
+- 三个新界面优先级选项：高、普通、低；旧 MEDIUM 存储编号保留，展示和筛选归入普通，不批量覆写旧值。
+- 手动、优先级、创建时间（旧到新）排序；沿用未完成/已完成分组，组内排序。
+- 手动上移/下移保存全局任务顺序；其他日期的同一任务沿用，非按日独立排序。
+- 当前日期有效任务的标题、备注搜索，忽略首尾空格与英文大小写；与完成状态、优先级筛选组合。
+- 条件按系统保存状态恢复，手动顺序存 Room；不承诺强制停止后的筛选条件恢复。
 
-## 构建与交付
+## 构建
 
-Android Studio 打开英文路径工程，使用 SDK 35、JDK 17/21，首次构建需要下载依赖：
+工具链不升级：Gradle Wrapper 8.9、AGP 8.7.3、Kotlin 2.0.21、SDK 35、JDK 21.0.12.1，字节码目标 17。
+本机配置 SDK、JAVA_HOME，在 local.properties 指定本机 SDK 路径（不进入源码交付包）。
 
-~~~powershell
-.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
-~~~
+```powershell
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
+```
 
-所有交付直接保存至本机 DailyFlow/deliverables，包含 APK、完整源码 ZIP、阶段报告、测试/Lint、截图与 SHA-256。0.2.1、0.3.0 旧版文件不覆盖。覆盖升级不要先卸载，旧版 APK 不保证可读取新 schema。源码包排除用户数据库、私钥、缓存、本机配置与原始逆向材料。
+已有本地 Robolectric JAR 时可设置 -ProbolectricDependencyDir=<本机目录>。
+测试证据和具体数量以本阶段最终报告为准，不将历史结果当作新结果。
 
-- [UI 优化清单](docs/ui-optimization-checklist.md)
-- [自动测试](docs/test-report.md)
-- [编译与安装](docs/build-and-install.md)
-- [设计决策](docs/decisions.md)
-- [架构](docs/architecture.md)
-- [功能规范](docs/feature-specification.md)
-- [桌面组件](docs/widget-implementation.md)
-- [项目计划](docs/project-plan.md)
+## 数据与限制
 
-Phase 1 保持静态研究范围完成、真机验证由用户主动豁免，A—J 跳过不记通过。没有修改原应用、没有新增原应用 E1。本轮完成后停止，不自动进入下一阶段。
+复用 priority、priorityOverride、sortOrder、createdAt；schema v4 未变，不需要 4→5 的结构迁移。既有 1→2→3→4 迁移保留，需验证真实旧库重开及读写。
+
+原有重复规则、单日例外、历史、草稿和小组件保留。原始 0.4.0 项目及交付物不改动。
+本地源码 ZIP/APK/报告/SHA-256 交付，不使用 GitHub。
+
+DailyFlow 是独立开发应用，早期参考第三方应用功能与结构，不是官方版本或完整复刻。第三方 APK、反编译内容、原始研究证据和私钥不进入本源码包。
+用户已决定不用手机、ADB 或模拟器验证；主机测试不构成澎湃OS或真实启动器兼容性证明。
+离线 lifecycle-livedata:2.8.7 解析问题仍是已知环境缺陷，本阶段使用原有官方仓库正常联网构建。

@@ -5,6 +5,8 @@ import java.time.LocalDate
 
 /** Notify after commit, never turn a committed task write into a reported save failure. */
 class UpdatingTaskRepository(private val delegate: TaskRepository, private val changed: () -> Unit) : TaskRepository by delegate {
+    override suspend fun moveTask(taskId: String, neighbourId: String, expectedOrder: Long, expectedNeighbourOrder: Long): Boolean =
+        delegate.moveTask(taskId, neighbourId, expectedOrder, expectedNeighbourOrder).also { if (it) notifyChanged() }
     override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) {
         delegate.changeRecurrence(taskId,effectiveFrom,rule,expectedRevision,today);notifyChanged()
     }
