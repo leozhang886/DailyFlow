@@ -21,6 +21,7 @@ import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.R
 import com.dailyflow.app.domain.TaskOccurrence
 import java.time.LocalDate
+import kotlin.math.floor
 
 private val ink = ColorProvider(day = Color(0xFF172033), night = Color(0xFFF1F5F9))
 private val muted = ColorProvider(day = Color(0xFF475569), night = Color(0xFFCBD5E1))
@@ -41,7 +42,7 @@ class DailyTaskWidget : GlanceAppWidget(errorUiLayout = R.layout.widget_error) {
 }
 
 @Composable
-internal fun DailyWidgetContent(state: WidgetSnapshot) {
+internal fun DailyWidgetContent(state: WidgetSnapshot, today: LocalDate = LocalDate.now()) {
     val context = LocalContext.current
     val size = LocalSize.current
     val scale = context.resources.configuration.fontScale
@@ -54,15 +55,15 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
     val widthPx = measure.px(size.width.value) - 2 * measure.px(12f)
     val heightPx = measure.px(size.height.value) - 2 * measure.px(12f)
     val headerWidth = widthPx - measure.px(48f)
-    val date = when {
-        shortDate && scale >= 2.5f -> "${state.date.dayOfMonth}日"
-        shortDate -> "%02d/%02d".format(java.util.Locale.ROOT, state.date.monthValue, state.date.dayOfMonth)
-        else -> state.date.toString()
-    }
-    val dateLines = if (shortDate) 1 else 2
-    val dateHeight = measure.measure(date, layout.dateFontSize, headerWidth, dateLines, bold = true).heightPx
+    val fullDate = state.date.toString()
+    val sameYear = state.date.year == today.year
+    val compactDateLabel = if (sameYear) "${state.date.monthValue}/${state.date.dayOfMonth}" else fullDate
+    val date = if (shortDate) compactDateLabel else fullDate
+    val compactDateLines = if (sameYear) 1 else 2
+    val dateLines = if (shortDate) compactDateLines else 2
+    val headerDate = measure.measure(date, layout.dateFontSize, headerWidth, dateLines, bold = true)
     val brandHeight = if (layout.showBrand) measure.measure("DailyFlow", 12f, headerWidth, 1).heightPx else 0
-    val headerHeight = maxOf(measure.px(48f), brandHeight + dateHeight)
+    val headerHeight = maxOf(measure.px(48f), brandHeight + headerDate.heightPx)
     val attention = state.attention != null || state.error
     val healthy = !state.loading && !attention
     val compactCompletion = state.allCompleted && scale > 1f
@@ -106,9 +107,39 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
     } else {
         normalSummary
     }
-    // When the header does not fit, move the date beside the open action.
-    val showHeader = headerHeight + summary.heightPx <= baseSpace
-    val afterSummary = baseSpace - summary.heightPx - if (showHeader) headerHeight else 0
+    val showHeader = headerDate.complete && headerHeight + summary.heightPx <= baseSpace
+    val compactFooterGap = 2.dp
+    fun compactFooter(padding: Float): Pair<WidgetMeasuredText, WidgetMeasuredText> {
+        val width = measure.px(size.width.value) - 2 * measure.px(padding)
+        fun pair(action: String): Pair<WidgetMeasuredText, WidgetMeasuredText> {
+            val open = measure.measure(action, 12f, width, 1)
+            val dateWidth = width - open.textWidthPx - measure.px(compactFooterGap.value)
+            val label = measure.measure(compactDateLabel, 12f, dateWidth, compactDateLines)
+            return label to open
+        }
+        return listOfNotNull(statusFooter?.text, safeFooter.text, "打开 App", "打开").distinct()
+            .asSequence().map(::pair).firstOrNull { (label, open) -> label.complete && open.complete }
+            ?: pair("打开")
+    }
+    val paddedFooter = if (showHeader) null else compactFooter(4f)
+    val horizontalPadding = when {
+        paddedFooter == null -> 12.dp
+        paddedFooter.first.complete -> 4.dp
+        else -> 0.dp
+    }
+    val compactFooter = if (paddedFooter?.first?.complete == false) compactFooter(0f) else paddedFooter
+    val footerSize = compactFooter?.let { (label, open) ->
+        maxOf(reservedFooter, measure.heightDp(maxOf(label.heightPx, open.heightPx)))
+    } ?: reservedFooter
+    // A two-line date may need the space otherwise used for decorative margins.
+    val verticalPadding = if (footerSize > reservedFooter) {
+        val occupied = measure.heightDp(summary.heightPx + measure.px(footerSize))
+        floor((size.height.value - occupied) / 2f).coerceIn(0f, 12f)
+    } else 12f
+    val afterText = measure.px(size.height.value) - 2 * measure.px(verticalPadding) -
+        measure.px(footerSize) - summary.heightPx - if (showHeader) headerHeight else 0
+    val sectionGap = if (afterText >= measure.px(4f)) 4.dp else 0.dp
+    val afterSummary = afterText - measure.px(sectionGap.value)
     val showProgress = healthy && progressHeight <= afterSummary
     val rowSpace = afterSummary - if (showProgress) progressHeight else 0
     val rows = if (statusMessage == null) {
@@ -125,24 +156,11 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             footer(label).takeIf(::fitsFooter) ?: footer("打开全部").takeIf(::fitsFooter) ?: safeFooter
         }
     }
-    val compactFooterPadding = 4.dp
-    val compactFooterGap = 2.dp
-    val compactFooter = if (showHeader) null else {
-        val availableWidth = measure.px(size.width.value) - 2 * measure.px(compactFooterPadding.value)
-        val compactDate = measure.measure("${state.date.monthValue}/${state.date.dayOfMonth}", 12f, availableWidth, 1)
-        val actionWidth = availableWidth - compactDate.textWidthPx - measure.px(compactFooterGap.value)
-        val openLabel = listOf(footerLabel.text, "打开 App", "打开").asSequence()
-            .map { measure.measure(it, 12f, actionWidth, 1) }
-            .firstOrNull { it.complete && it.heightPx <= measure.px(reservedFooter) }
-            ?: footer("打开")
-        compactDate to openLabel
-    }
-    val dateSemantics = GlanceModifier.semantics { contentDescription = state.date.toString() }
+    val dateSemantics = GlanceModifier.semantics { contentDescription = fullDate }
     val openAction = GlanceModifier.clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))
         .semantics { contentDescription = if (attention) "打开 App 处理" else footerLabel.text }
-    val horizontalPadding = if (compactFooter == null) 12.dp else compactFooterPadding
     Column(GlanceModifier.fillMaxSize().appWidgetBackground().background(surface)
-        .padding(horizontal = horizontalPadding, vertical = 12.dp)) {
+        .padding(horizontal = horizontalPadding, vertical = verticalPadding.dp)) {
         if (showHeader) Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(GlanceModifier.defaultWeight().clickable(actionStartActivity(WidgetNavigation.homeIntent(context)))) {
                 if(layout.showBrand)Text("DailyFlow", style = TextStyle(color = accent, fontSize = 12.sp))
@@ -158,9 +176,9 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             Spacer(GlanceModifier.height(2.dp))
             LinearProgressIndicator(progress = state.progress, modifier = GlanceModifier.fillMaxWidth().height(4.dp), color = accent, backgroundColor = muted)
         }
-        Spacer(GlanceModifier.height(4.dp))
+        if (sectionGap.value > 0f) Spacer(GlanceModifier.height(sectionGap))
         Column(GlanceModifier.fillMaxWidth().defaultWeight()) {
-            if (statusBody != null) {
+            if (statusBody != null && statusBody.heightPx <= rowSpace) {
                 Text(statusBody.text, maxLines = statusBody.lines,
                 modifier = GlanceModifier.fillMaxWidth().clickable(actionStartActivity(WidgetNavigation.homeIntent(context))),
                 style = TextStyle(color = if(attention) ink else muted, fontSize = 14.sp))
@@ -191,9 +209,9 @@ internal fun DailyWidgetContent(state: WidgetSnapshot) {
             )
         } else {
             val (dateLabel, openLabel) = compactFooter
-            Row(GlanceModifier.fillMaxWidth().height(reservedFooter.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(GlanceModifier.fillMaxWidth().height(footerSize.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(dateLabel.text, modifier = GlanceModifier.defaultWeight().then(dateSemantics),
-                    style = TextStyle(color = ink, fontSize = 12.sp), maxLines = 1)
+                    style = TextStyle(color = ink, fontSize = 12.sp), maxLines = dateLabel.lines)
                 Spacer(GlanceModifier.width(compactFooterGap))
                 Text(openLabel.text, modifier = GlanceModifier.fillMaxHeight().then(openAction),
                     style = TextStyle(color = accent, fontSize = 12.sp), maxLines = openLabel.lines)

@@ -22,7 +22,6 @@ import com.dailyflow.app.data.TaskDayStateEntity
 import com.dailyflow.app.data.TaskEntity
 import java.io.File
 import java.time.LocalDate
-import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +44,7 @@ import org.robolectric.annotation.*
 
 @OptIn(ExperimentalGlanceRemoteViewsApi::class)
 abstract class Fix3DateAudit : Round3PressureAudit() {
+    protected open val evidenceGroup = "fix3-date-semantics"
     protected data class DateFrame(val label: String, val description: String)
 
     protected suspend fun renderDate(
@@ -55,6 +55,7 @@ abstract class Fix3DateAudit : Round3PressureAudit() {
         fontScale: Float,
         sample: String,
         host: Activity? = null,
+        today: LocalDate = LocalDate.now(),
     ): DateFrame {
         RuntimeEnvironment.setQualifiers("w411dp-h891dp-${densityDpi}dpi")
         val configuration = Configuration(app.resources.configuration).apply { this.fontScale = fontScale }
@@ -65,7 +66,7 @@ abstract class Fix3DateAudit : Round3PressureAudit() {
         @Suppress("DEPRECATION") app.resources.updateConfiguration(configuration, metrics)
         val width = (widthDp * metrics.density).roundToInt()
         val height = (heightDp * metrics.density).roundToInt()
-        val remote = GlanceRemoteViews().compose(app, DpSize(widthDp.dp, heightDp.dp)) { DailyWidgetContent(state) }
+        val remote = GlanceRemoteViews().compose(app, DpSize(widthDp.dp, heightDp.dp)) { DailyWidgetContent(state, today) }
         val root = remote.remoteViews.apply(app, null) as ViewGroup
         host?.setContentView(root, ViewGroup.LayoutParams(width, height))
         root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -84,8 +85,9 @@ abstract class Fix3DateAudit : Round3PressureAudit() {
         }
         if (date == null) issues.add("No accessible date node for ${state.date}")
         val dateText = date?.text?.toString()
-        val allowed = setOf(state.date.toString(), "${state.date.monthValue}/${state.date.dayOfMonth}",
-            "%02d/%02d".format(Locale.ROOT, state.date.monthValue, state.date.dayOfMonth), "${state.date.dayOfMonth}日")
+        val allowed = if (state.date.year == today.year) {
+            setOf(state.date.toString(), "${state.date.monthValue}/${state.date.dayOfMonth}")
+        } else setOf(state.date.toString())
         if (dateText !in allowed) issues.add("Wrong visible date: $dateText for ${state.date}")
         val expectedRatio = "${state.completedCount}/${state.tasks.size}"
         val ratio = Regex("[0-9]+\\s*/\\s*[0-9]+")
@@ -117,7 +119,7 @@ abstract class Fix3DateAudit : Round3PressureAudit() {
             route = shadow.nextStartedActivity?.dataString
             if (route != "dailyflow://widget/today") issues.add("Wrong open route: $route")
         }
-        val path = File(System.getProperty("user.dir"), "build/fix3-date-semantics/${method.methodName}/$sample").apply { mkdirs() }
+        val path = File(System.getProperty("user.dir"), "build/$evidenceGroup/${method.methodName}/$sample").apply { mkdirs() }
         val measurement = JSONObject().put("sdk", android.os.Build.VERSION.SDK_INT)
             .put("widthDp", widthDp).put("heightDp", heightDp).put("densityDpi", densityDpi).put("fontScale", fontScale)
             .put("snapshotDate", state.date.toString()).put("dateText", dateText)
@@ -175,10 +177,10 @@ class WidgetDateSemanticsTest : Fix3DateAudit() {
                 }
                 val december = LocalDate.of(2026, 12, 31)
                 val january = december.plusDays(1)
-                val before = renderDate(fixture(december, 199999, 200000), 180, 200, dpi, 3f, "year-end-$dpi", host.get())
-                val after = renderDate(fixture(january, 199999, 200000), 180, 200, dpi, 3f, "new-year-$dpi", host.get())
+                val before = renderDate(fixture(december, 199999, 200000), 180, 200, dpi, 3f, "year-end-$dpi", host.get(), december)
+                val after = renderDate(fixture(january, 199999, 200000), 180, 200, dpi, 3f, "new-year-$dpi", host.get(), december)
                 assertEquals("12/31", before.label)
-                assertEquals("1/1", after.label)
+                assertEquals("2027-01-01", after.label)
                 assertNotEquals(before.description, after.description)
             }
             val full = renderDate(fixture(yesterday, 199999, 200000), 320, 380, 420, 1f, "full-date", host.get())
