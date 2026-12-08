@@ -13,13 +13,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun LowSpaceDatabaseScreen(message: String = BackupDiskSpace.OPEN_MESSAGE, retry: (suspend () -> Unit)? = null) {
+internal fun LowSpaceDatabaseScreen(
+    message: String = BackupDiskSpace.OPEN_MESSAGE,
+    title: String = "任务数据库暂时无法打开",
+    retryLabel: String = "重试打开数据库",
+    onLater: (() -> Unit)? = null,
+    retry: (suspend () -> Unit)? = null,
+) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.safeDrawingPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("任务数据库暂时无法打开", style = MaterialTheme.typography.headlineSmall)
+            Text(title, style = MaterialTheme.typography.headlineSmall)
             NoticeCard(error ?: message, error = true)
             if (retry != null) Button(enabled = !busy, onClick = {
                 busy = true
@@ -30,7 +36,8 @@ internal fun LowSpaceDatabaseScreen(message: String = BackupDiskSpace.OPEN_MESSA
                     catch (_: Exception) { error = "数据库仍未能验证打开，原件已保留。" }
                     finally { busy = false }
                 }
-            }) { Text(if (busy) "正在核对" else "重试打开数据库") }
+            }) { Text(if (busy) "正在核对" else retryLabel) }
+            if (onLater != null) TextButton(enabled = !busy, onClick = onLater) { Text("稍后处理") }
         }
     }
 }

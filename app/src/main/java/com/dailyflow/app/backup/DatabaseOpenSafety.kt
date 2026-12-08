@@ -48,8 +48,11 @@ internal object DatabaseOpenSafety {
     private fun reportSpace(context: Context) {
         (context.applicationContext as? DailyFlowApplication)?.reportDatabaseIssue(BackupDiskSpace.OPEN_MESSAGE)
     }
-    fun currentBlocked(context: Context): Boolean = try { blocked(context,ActiveDatabase.selectedName(context)) } catch (_: Exception) { true }
-    private fun free(context: Context): Long {
+    fun currentBlocked(context: Context): Boolean = try {
+        val name = ActiveDatabase.selectedName(context)
+        blocked(context, name) || FirstDatabaseInitialization.retryPending(context, name)
+    } catch (_: Exception) { true }
+    fun free(context: Context): Long {
         val immediate = context.filesDir.usableSpace
         return try {
             val manager = context.getSystemService(android.os.storage.StorageManager::class.java)

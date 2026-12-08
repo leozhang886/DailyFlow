@@ -17,6 +17,7 @@ import com.dailyflow.app.ui.PlanningViewModel
 import com.dailyflow.app.backup.ActiveDatabase
 import com.dailyflow.app.backup.BackupFailure
 import com.dailyflow.app.backup.BackupDiskSpace
+import com.dailyflow.app.backup.FirstDatabaseInitialization
 import com.dailyflow.app.ui.LowSpaceDatabaseScreen
 import com.dailyflow.app.ui.ColdRescueScreen
 import androidx.compose.runtime.collectAsState
@@ -31,14 +32,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val app = application as DailyFlowApplication
-        val issue = if (ActiveDatabase.rescuePending(app)) null else runCatching { ActiveDatabase.selectedName(app) }.exceptionOrNull()
-        if (ActiveDatabase.rescuePending(app) || issue != null) {
+        val selection = if (ActiveDatabase.rescuePending(app)) null else runCatching { ActiveDatabase.selectedName(app) }
+        val issue = selection?.exceptionOrNull()
+        val firstRetry = selection?.getOrNull()?.let { FirstDatabaseInitialization.retryPending(app, it) } == true
+        if (ActiveDatabase.rescuePending(app) || issue != null || firstRetry) {
             recoveryMode = true
             setContent {
+                val currentIssue by app.databaseIssue.collectAsState()
                 FlowTheme {
-                    val message = (issue as? BackupFailure)?.explanation
-                    if (message == BackupDiskSpace.CLOSE_MESSAGE) LowSpaceDatabaseScreen(message)
-                    else ColdRescueScreen(app, !app.databaseWasInitialized, message, { recreate() }, { finishAndRemoveTask() })
+                    val message = (issue as? BackupFailure)?.explanation ?: currentIssue
+                    when {
+                        firstRetry && (message == null || message == FirstDatabaseInitialization.MESSAGE) ->
+                            firstInitializationRetry(app)
+                        message == BackupDiskSpace.CLOSE_MESSAGE -> LowSpaceDatabaseScreen(message)
+                        else -> ColdRescueScreen(app, !app.databaseWasInitialized, message, { recreate() }, { finishAndRemoveTask() })
+                    }
                 }
             }
             return
@@ -52,6 +60,7 @@ class MainActivity : ComponentActivity() {
             FlowTheme {
                 when {
                     issue == BackupDiskSpace.CLOSE_MESSAGE -> LowSpaceDatabaseScreen(BackupDiskSpace.CLOSE_MESSAGE)
+                    issue == FirstDatabaseInitialization.MESSAGE -> firstInitializationRetry(app)
                     issue == BackupDiskSpace.OPEN_MESSAGE -> LowSpaceDatabaseScreen {
                         app.retryDatabaseOpen()
                         recreate()
@@ -62,6 +71,19 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    @androidx.compose.runtime.Composable
+    private fun firstInitializationRetry(app: DailyFlowApplication) {
+        LowSpaceDatabaseScreen(
+            message = FirstDatabaseInitialization.MESSAGE,
+            title = FirstDatabaseInitialization.TITLE,
+            retryLabel = "重新尝试",
+            onLater = { finishAndRemoveTask() },
+        ) {
+            app.retryDatabaseOpen()
+            recreate()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         if (recoveryMode || ActiveDatabase.rescuePending(this) || (application as DailyFlowApplication).databaseIssue.value!=null) return

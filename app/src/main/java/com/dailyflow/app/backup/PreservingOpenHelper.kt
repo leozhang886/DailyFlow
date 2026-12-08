@@ -9,9 +9,20 @@ import java.io.File
 class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, private val fault: (String)->Unit = {}) : SupportSQLiteOpenHelper.Factory {
     override fun create(configuration: SupportSQLiteOpenHelper.Configuration): SupportSQLiteOpenHelper {
         val original = configuration.callback
+        var firstAttempt: FirstDatabaseInitialization.Attempt? = null
+        var callbackReportedFull = false
+        fun observeCapacity(block: () -> Unit) {
+            try { block() } catch (e: Exception) {
+                if (firstAttempt != null && BackupDiskSpace.isFull(e)) callbackReportedFull = true
+                throw e
+            }
+        }
         val callback = object : SupportSQLiteOpenHelper.Callback(original.version) {
-            override fun onConfigure(db: SupportSQLiteDatabase) = original.onConfigure(db)
-            override fun onCreate(db: SupportSQLiteDatabase) = original.onCreate(db)
+            override fun onConfigure(db: SupportSQLiteDatabase) {
+                callbackReportedFull = false
+                observeCapacity { original.onConfigure(db) }
+            }
+            override fun onCreate(db: SupportSQLiteDatabase) = observeCapacity { original.onCreate(db) }
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = original.onUpgrade(db, oldVersion, newVersion)
             override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = original.onDowngrade(db, oldVersion, newVersion)
             override fun onOpen(db: SupportSQLiteDatabase) { original.onOpen(db);fault("inside-native-open") }
@@ -25,6 +36,7 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
         return object : SupportSQLiteOpenHelper by delegate {
             private val safetyIdentity=configuration.name?.let{DatabaseLease.key(configuration.context,it)}
             private var checked = false
+            private var unconfirmedFirstAttempt = false
             private var lease: DatabaseLease? = null
             private var sealed: File? = null
             private var native: SupportSQLiteDatabase? = null
@@ -34,8 +46,12 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                 if (name != null) {
                     lease=DatabaseLease.acquire(configuration.context,name)
                     try {
-                        if(ActiveDatabase.validName(name)) sealed=if(availableBytes==null)DatabaseOpenSafety.verify(configuration.context,name,lease!!,fault=fault) else DatabaseOpenSafety.verify(configuration.context,name,lease!!,availableBytes,fault)
-                        else {
+                        if (ActiveDatabase.validName(name)) {
+                            val context = configuration.context
+                            val available = availableBytes ?: { DatabaseOpenSafety.free(context) }
+                            firstAttempt = FirstDatabaseInitialization.prepare(context, name, lease!!, available)
+                            if (firstAttempt == null) sealed = DatabaseOpenSafety.verify(context, name, lease!!, available, fault)
+                        } else {
                             val original=configuration.context.getDatabasePath(name)
                             if(original.exists()) { val header=ByteArray(16);val size=original.inputStream().use{it.read(header)};requireBackup(size==16 && header.contentEquals("SQLite format 3\u0000".toByteArray(Charsets.US_ASCII)),"数据库文件损坏，未打开原件") }
                             else requireBackup(listOf("-wal","-shm","-journal").none{File(original.path+it).exists()},"主库缺失，未创建空库")
@@ -45,11 +61,39 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                 checked = true
             }
             @Synchronized private fun database(write:Boolean):SupportSQLiteDatabase {
+                requireBackup(!unconfirmedFirstAttempt, DatabaseOpenSafety.MESSAGE)
                 if(checked && safetyIdentity!=null)requireBackup(!DatabaseOpenSafety.liveBlocked(safetyIdentity),DatabaseOpenSafety.MESSAGE)
                 checkOriginal()
+                val attempt = firstAttempt
+                callbackReportedFull = false
+                var nativeReturned = false
                 val opened = try {
-                    (if (write) delegate.writableDatabase else delegate.readableDatabase).also { fault("after-native-open") }
+                    if (attempt != null) {
+                        attempt.beforeOpen()
+                        fault("first-init-before-native-open")
+                    }
+                    val db = if (write) delegate.writableDatabase else delegate.readableDatabase
+                    nativeReturned = true
+                    fault("after-native-open")
+                    attempt?.verifyAndComplete(db, fault)
+                    firstAttempt = null
+                    db
                 } catch(e:Exception){
+                    if (attempt != null) {
+                        val deferred = if (!nativeReturned && (callbackReportedFull || BackupDiskSpace.isFull(e))) {
+                            runCatching { attempt.deferSpaceFailure(delegate::close, fault) }.getOrNull()
+                        } else null
+                        firstAttempt = null
+                        if (deferred != null) {
+                            lease?.close()
+                            lease = null
+                            checked = false
+                            throw deferred
+                        }
+                        unconfirmedFirstAttempt = true
+                        attempt.unconfirmed()
+                        throw BackupFailure(DatabaseOpenSafety.MESSAGE)
+                    }
                     val protectedName=configuration.name?.takeIf(ActiveDatabase::validName)
                     if(protectedName!=null) {
                         DatabaseOpenSafety.block(configuration.context,protectedName,sealed,"NATIVE_OPEN_FAILED")
@@ -65,7 +109,12 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
                     // The immutable seal operation completes once the actual native open succeeds.
                     // A later process exit can leave the live connection without a close callback.
                     try { sealed?.let(SealRetention::opened) } catch (_: Exception) { }
-                    DatabaseFileLifecycle.maintain(configuration.context, name, opened, sealed, fault)
+                    // A verified first open has no prior seal. With no managed stages,
+                    // there is no work that needs the application-wide backup lease.
+                    val needsMaintenance = attempt == null || runCatching {
+                        StageFileLifecycle.groupNames(configuration.context).isNotEmpty()
+                    }.getOrDefault(true)
+                    if (needsMaintenance) DatabaseFileLifecycle.maintain(configuration.context, name, opened, sealed, fault)
                 }
                 native = opened
                 return opened
@@ -73,7 +122,8 @@ class PreservingOpenHelper(private val availableBytes: (() -> Long)? = null, pri
             override val writableDatabase: SupportSQLiteDatabase get() = database(true)
             override val readableDatabase: SupportSQLiteDatabase get() = database(false)
             @Synchronized override fun close() {
-                // A known damaged live connection must not checkpoint/delete WAL on close.
+                // A known damaged or unconfirmed live connection must not checkpoint WAL on close.
+                requireBackup(!unconfirmedFirstAttempt, DatabaseOpenSafety.MESSAGE)
                 if(checked && safetyIdentity!=null)requireBackup(!DatabaseOpenSafety.liveBlocked(safetyIdentity),DatabaseOpenSafety.MESSAGE)
                 val name = configuration.name
                 val seal = sealed

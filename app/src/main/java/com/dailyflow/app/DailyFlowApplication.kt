@@ -15,7 +15,8 @@ class DailyFlowApplication : Application() {
     val databaseIssue: kotlinx.coroutines.flow.StateFlow<String?> = databaseIssueMutable
     internal fun reportDatabaseIssue(message:String) { databaseIssueMutable.value=message }
     internal suspend fun retryDatabaseOpen() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        database.openHelper.readableDatabase
+        com.dailyflow.app.backup.FirstDatabaseInitialization.explicitlyRetry { database.openHelper.readableDatabase }
+        databaseIssueMutable.compareAndSet(com.dailyflow.app.backup.FirstDatabaseInitialization.MESSAGE, null)
         databaseIssueMutable.compareAndSet(com.dailyflow.app.backup.BackupDiskSpace.OPEN_MESSAGE, null)
     }
     private val databaseHandle = lazy { DailyFlowDatabase.open(this) }
