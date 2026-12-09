@@ -70,11 +70,32 @@ internal object WidgetTaskCollection {
         if (!inline) {
             views.setRemoteAdapter(R.id.widget_task_list, adapterIntent(context, id, metadata, k80Compatibility))
         }
+        bindRowTemplate(views, context, id)
+        return !inline
+    }
+
+    @androidx.annotation.RequiresApi(31)
+    fun tryNativeInline(
+        views: RemoteViews, context: Context, id: Int, metadata: Boolean, tasks: List<TaskOccurrence>,
+    ): Boolean {
+        if (!WidgetInlineCollection.bind(views, context, id, metadata, tasks, singleLayout = true)) return false
+        bindRowTemplate(views, context, id)
+        return true
+    }
+
+    @androidx.annotation.RequiresApi(31)
+    fun bindNativePage(
+        views: RemoteViews, context: Context, id: Int, metadata: Boolean, tasks: List<TaskOccurrence>,
+    ) {
+        views.setRemoteAdapter(R.id.widget_task_list, WidgetInlineCollection.build(context, id, metadata, tasks))
+        bindRowTemplate(views, context, id)
+    }
+
+    private fun bindRowTemplate(views: RemoteViews, context: Context, id: Int) {
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val template = PendingIntent.getBroadcast(context, 0, WidgetClickIntents.rowTemplate(context, id),
             PendingIntent.FLAG_UPDATE_CURRENT or mutable)
         views.setPendingIntentTemplate(R.id.widget_task_list, template)
-        return !inline
     }
 
     @Suppress("DEPRECATION")
@@ -111,11 +132,7 @@ private object WidgetInlineCollection {
             val sizes = options.getParcelableArrayList<android.util.SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
             UPDATE_BUDGET / (sizes?.size ?: 0).coerceAtLeast(2)
         }
-        val builder = RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(1)
-        tasks.forEachIndexed { position, task ->
-            builder.addItem(position.toLong(), widgetTaskRow(context, id, metadata, task))
-        }
-        val collection = builder.build()
+        val collection = build(context, id, metadata, tasks)
         val parcel = Parcel.obtain()
         try {
             collection.writeToParcel(parcel, 0)
@@ -125,6 +142,14 @@ private object WidgetInlineCollection {
         } finally {
             parcel.recycle()
         }
+    }
+
+    fun build(context: Context, id: Int, metadata: Boolean, tasks: List<TaskOccurrence>): RemoteViews.RemoteCollectionItems {
+        val builder = RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(1)
+        tasks.forEachIndexed { position, task ->
+            builder.addItem(position.toLong(), widgetTaskRow(context, id, metadata, task))
+        }
+        return builder.build()
     }
 }
 

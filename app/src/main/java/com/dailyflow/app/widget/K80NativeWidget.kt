@@ -2,8 +2,10 @@ package com.dailyflow.app.widget
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
@@ -11,7 +13,14 @@ import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.R
 import com.dailyflow.app.calendar.CalendarWorkStatus
 import java.time.LocalDate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -19,8 +28,28 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal object K80NativeWidget {
     const val REFRESH = "com.dailyflow.app.WIDGET_K80_REFRESH"
     private val publication = Mutex()
+    private val pageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pages = mutableMapOf<Int, K80ListPage>()
 
-    suspend fun update(context: Context, id: Int) = publication.withLock {
+    fun requestPage(context: Context, request: K80ListRequest, pending: BroadcastReceiver.PendingResult?) {
+        val app = context.applicationContext
+        pageScope.launch {
+            try {
+                withTimeout(8_000) { update(app, request.widgetId, request) }
+            } catch (_: TimeoutCancellationException) {
+                WidgetUpdates.request(app)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: RuntimeException) {
+                android.util.Log.w("DailyFlowWidget", "List page refresh failed")
+                WidgetUpdates.request(app)
+            } finally {
+                pending?.finish()
+            }
+        }
+    }
+
+    suspend fun update(context: Context, id: Int, request: K80ListRequest? = null) = publication.withLock {
         if (!WidgetClickIntents.belongsToProvider(context, id) || id <= 0) return@withLock
         val app = context.applicationContext as DailyFlowApplication
         val today = LocalDate.now()
@@ -28,14 +57,33 @@ internal object K80NativeWidget {
             app.widgetStates.observeDate(today).first { !it.loading }
         }) { "Native widget snapshot timed out" }
         val manager = AppWidgetManager.getInstance(context)
-        val publication = render(context, id, frame, manager.getAppWidgetOptions(id), today)
-        manager.updateAppWidget(id, publication.views)
-        if (publication.refreshService) WidgetTaskCollection.invalidate(context, id)
+        if (pages.isNotEmpty()) {
+            val provider = android.content.ComponentName(context, DailyTaskWidgetReceiver::class.java)
+            pages.keys.retainAll(manager.getAppWidgetIds(provider).toSet())
+        }
+        val current = pages[id]?.takeIf { it.date == today }
+        val position = when {
+            request == null -> current?.start ?: 0
+            request.widgetId != id || request.date != today -> return@withLock
+            current == null -> 0 // The display cursor is rebuilt after an app process restart.
+            !current.accepts(request) -> return@withLock
+            else -> request.target
+        }
+        val result = render(context, id, frame, manager.getAppWidgetOptions(id), today, position,
+            resetScroll = request != null)
+        manager.updateAppWidget(id, result.views)
+        if (result.page == null) pages.remove(id) else pages[id] = result.page
+        if (result.refreshService) WidgetTaskCollection.invalidate(context, id)
     }
 
-    internal data class Publication(val views: RemoteViews, val refreshService: Boolean)
+    internal data class Publication(
+        val views: RemoteViews, val refreshService: Boolean = false, val page: K80ListPage? = null,
+    )
 
-    internal fun render(context: Context, id: Int, frame: WidgetSnapshot, options: Bundle, today: LocalDate): Publication {
+    internal fun render(
+        context: Context, id: Int, frame: WidgetSnapshot, options: Bundle, today: LocalDate,
+        position: Int = 0, resetScroll: Boolean = false,
+    ): Publication {
         val healthy = !frame.loading && !frame.error && frame.attention == null
         val hasTasks = healthy && frame.tasks.isNotEmpty()
         val scale = context.resources.configuration.fontScale
@@ -45,11 +93,6 @@ internal object K80NativeWidget {
         val showMetadata = !narrow && scale < 1.6f &&
             options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 280) >= 360
         val result = RemoteViews(context.packageName, R.layout.widget_k80_native)
-        // Submit the same snapshot for the header and collection in a single top-level update.
-        val refreshService = hasTasks && WidgetTaskCollection.bind(
-            result, context, id, showMetadata, frame.tasks, k80Compatibility = true, singleLayout = true,
-        )
-
         val date = frame.date
         val weekday = "周" + listOf("一", "二", "三", "四", "五", "六", "日")[date.dayOfWeek.value - 1]
         val dateText = when {
@@ -108,7 +151,17 @@ internal object K80NativeWidget {
             setOnClickPendingIntent(R.id.widget_k80_refresh, refresh)
             setOnClickPendingIntent(R.id.widget_k80_date, home)
             setOnClickPendingIntent(R.id.widget_k80_open, home)
+            setViewVisibility(R.id.widget_k80_pager, View.GONE)
         }
-        return Publication(result, refreshService)
+        if (!hasTasks) return Publication(result)
+        if (Build.VERSION.SDK_INT < 31) {
+            return Publication(result, refreshService = WidgetTaskCollection.bind(
+                result, context, id, showMetadata, frame.tasks, k80Compatibility = true, singleLayout = true,
+            ))
+        }
+        if (WidgetTaskCollection.tryNativeInline(result, context, id, showMetadata, frame.tasks)) {
+            return Publication(result)
+        }
+        return K80LargeCollection.render(result, context, id, showMetadata, frame, position, resetScroll)
     }
 }

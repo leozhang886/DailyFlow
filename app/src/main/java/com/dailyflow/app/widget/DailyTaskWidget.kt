@@ -305,6 +305,12 @@ class DailyTaskWidgetReceiver : GlanceAppWidgetReceiver() {
         else super.onAppWidgetOptionsChanged(context, manager, id, options)
     }
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == K80ListRequest.ACTION) {
+            if (usesK80NativeWidget()) {
+                K80ListRequest.decode(context, intent)?.let { K80NativeWidget.requestPage(context, it, goAsync()) }
+            }
+            return
+        }
         if (intent.action == K80NativeWidget.REFRESH) {
             val id = intent.getIntExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 0)
             if (usesK80NativeWidget() && id > 0 && WidgetClickIntents.belongsToProvider(context, id)) {

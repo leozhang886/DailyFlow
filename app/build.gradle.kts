@@ -16,7 +16,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
-        debug { versionNameSuffix = "-widget-round3" }
+        debug { versionNameSuffix = "-widget-round3-audit-fix1" }
         release {
             isDebuggable = false
             isMinifyEnabled = false
