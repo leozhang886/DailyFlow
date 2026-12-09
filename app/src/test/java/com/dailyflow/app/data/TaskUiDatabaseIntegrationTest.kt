@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import com.dailyflow.app.domain.*
 import com.dailyflow.app.ui.*
 import java.time.*
@@ -34,7 +35,16 @@ class TaskUiDatabaseIntegrationTest {
         repo=RoomTaskRepository(db)
         vm=DailyViewModel(repo,Clock.fixed(Instant.parse("2026-10-27T04:00:00Z"),ZoneOffset.UTC)); store.put("ui",vm)
     }
-    @After fun close() { store.clear(); db.close(); Dispatchers.resetMain() }
+    @After fun close() {
+        val job = if (::vm.isInitialized) vm.viewModelScope.coroutineContext[Job] else null
+        try {
+            store.clear()
+            runBlocking { withTimeout(10_000) { job?.join() } }
+        } finally {
+            try { if (::db.isInitialized) db.close() }
+            finally { Dispatchers.resetMain() }
+        }
+    }
     private suspend fun message(text:String) = withTimeout(10000) { vm.interaction.first { it.message==text } }
     @Test fun createFromViewModelReallySavesAndRefreshesDay() = runBlocking {
         vm.newTask(); vm.setTitle("真实数据库任务"); vm.setNote("已连接"); vm.setTime(754); vm.setPriority(Priority.HIGH)
@@ -49,7 +59,7 @@ class TaskUiDatabaseIntegrationTest {
         vm.openDetails(row); vm.requestEdit(row); vm.confirmEditScope()
         withTimeout(10000) { vm.interaction.first { it.page==TaskPage.EDITOR && !it.busy } }
         vm.setTitle("只改今天"); vm.saveEditor(); message("已保存修改")
-        assertEquals("只改今天",repo.observeDay(date).first().single().title)
+        assertEquals("原系列",repo.observeDay(date).first().single().title);assertEquals("只改今天",db.taskDao().exception(id,date)!!.titleOverride)
         assertTrue(repo.observeDay(date).first().single().completed)
         assertEquals("原系列",repo.observeDay(date.plusDays(1)).first().single().title)
     }

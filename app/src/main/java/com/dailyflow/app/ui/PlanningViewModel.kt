@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.*
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlanningViewModel(private val repository:TaskRepository,private val clock:Clock=Clock.systemDefaultZone(),private val saved:SavedStateHandle=SavedStateHandle()):ViewModel(){
+    val calendarRuleEditingEnabled get() = repository.calendarRuleEditingEnabled
     private val restored=DraftStateCodec.decodeRule(saved["ruleForm"])
     private val mutable=MutableStateFlow(if(restored==null)PlanningState() else PlanningState(page=PlanningPage.RULE,form=restored,message="已恢复未保存的规则草稿"))
     val state=mutable.asStateFlow()
@@ -41,7 +42,10 @@ class PlanningViewModel(private val repository:TaskRepository,private val clock:
     }
     fun openExceptions(series:SeriesSummary){mutable.value=PlanningState(page=PlanningPage.EXCEPTIONS,exceptionSeries=series)}
     private fun change(edit:(RuleSettings)->RuleSettings){val s=state.value;if(s.busy)return;val f=s.form?:return;mutable.value=s.copy(form=f.copy(settings=edit(f.settings)),error=null,confirmRule=false)}
-    fun frequency(f:Frequency)=change{it.copy(frequency=f)}
+    fun frequency(f: Frequency) {
+        if (f.usesCalendar && !calendarRuleEditingEnabled) return
+        change { it.copy(frequency = f, intervalText = if (f.usesCalendar) "1" else it.intervalText) }
+    }
     fun interval(s:String)=change{it.copy(intervalText=s)}
     fun effectiveDate(date:LocalDate)=change{it.copy(effectiveFrom=date)}
     fun until(date:LocalDate?)=change{it.copy(untilDate=date)}
