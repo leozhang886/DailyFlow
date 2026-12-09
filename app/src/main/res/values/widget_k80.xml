@@ -1,0 +1,5 @@
+<resources>
+    <color name="widget_k80_surface">#F5F7FF</color>
+    <string name="widget_k80_refresh_label">刷新今日任务</string>
+    <string name="widget_k80_open_label">打开 App</string>
+</resources>

@@ -28,6 +28,10 @@ internal fun shouldUseK80CompatibilityService(
     model: String,
 ): Boolean = debug && sdk == 37 && manufacturer.equals("Xiaomi", ignoreCase = true) && model == "24122RKC7C"
 
+internal fun usesK80NativeWidget(): Boolean = shouldUseK80CompatibilityService(
+    BuildConfig.DEBUG, Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.MODEL,
+)
+
 internal object WidgetTaskCollection {
     fun adapterIntent(context: Context, id: Int, metadata: Boolean, k80Compatibility: Boolean = false): Intent {
         val uri = Uri.Builder().scheme("dailyflow").authority("widget-collection")
@@ -39,23 +43,38 @@ internal object WidgetTaskCollection {
         return Intent(context, WidgetTaskListService::class.java).setData(uri.build())
     }
 
-    @Suppress("DEPRECATION") // On-demand rows remain available on older hosts and for large collections.
     fun views(
         context: Context,
         id: Int,
         metadata: Boolean,
         tasks: List<TaskOccurrence> = emptyList(),
-        k80Compatibility: Boolean = shouldUseK80CompatibilityService(
-            BuildConfig.DEBUG, Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.MODEL,
-        ),
-    ): RemoteViews = RemoteViews(context.packageName, R.layout.widget_task_list).apply {
-        val inline = !k80Compatibility && Build.VERSION.SDK_INT >= 31 && id > 0 &&
-            WidgetInlineCollection.bind(this, context, id, metadata, tasks)
-        if (!inline) setRemoteAdapter(R.id.widget_task_list, adapterIntent(context, id, metadata, k80Compatibility))
+        k80Compatibility: Boolean = usesK80NativeWidget(),
+        @androidx.annotation.LayoutRes rootLayout: Int = R.layout.widget_task_list,
+    ): RemoteViews = RemoteViews(context.packageName, rootLayout).apply {
+        bind(this, context, id, metadata, tasks, k80Compatibility)
+    }
+
+    /** Returns true when the publication needs a service-backed collection refresh. */
+    @Suppress("DEPRECATION") // Keep all rows accessible when a collection exceeds the inline budget.
+    fun bind(
+        views: RemoteViews,
+        context: Context,
+        id: Int,
+        metadata: Boolean,
+        tasks: List<TaskOccurrence>,
+        k80Compatibility: Boolean,
+        singleLayout: Boolean = false,
+    ): Boolean {
+        val inline = (singleLayout || !k80Compatibility) && Build.VERSION.SDK_INT >= 31 && id > 0 &&
+            WidgetInlineCollection.bind(views, context, id, metadata, tasks, singleLayout)
+        if (!inline) {
+            views.setRemoteAdapter(R.id.widget_task_list, adapterIntent(context, id, metadata, k80Compatibility))
+        }
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val template = PendingIntent.getBroadcast(context, 0, WidgetClickIntents.rowTemplate(context, id),
             PendingIntent.FLAG_UPDATE_CURRENT or mutable)
-        setPendingIntentTemplate(R.id.widget_task_list, template)
+        views.setPendingIntentTemplate(R.id.widget_task_list, template)
+        return !inline
     }
 
     @Suppress("DEPRECATION")
@@ -84,11 +103,14 @@ private object WidgetInlineCollection {
         id: Int,
         metadata: Boolean,
         tasks: List<TaskOccurrence>,
+        singleLayout: Boolean,
     ): Boolean {
         if (tasks.isEmpty() || tasks.size > MAX_EAGER_ROWS) return false
-        val options = AppWidgetManager.getInstance(context).getAppWidgetOptions(id)
-        val sizes = options.getParcelableArrayList<android.util.SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
-        val budget = UPDATE_BUDGET / (sizes?.size ?: 0).coerceAtLeast(2)
+        val budget = if (singleLayout) UPDATE_BUDGET else {
+            val options = AppWidgetManager.getInstance(context).getAppWidgetOptions(id)
+            val sizes = options.getParcelableArrayList<android.util.SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+            UPDATE_BUDGET / (sizes?.size ?: 0).coerceAtLeast(2)
+        }
         val builder = RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(1)
         tasks.forEachIndexed { position, task ->
             builder.addItem(position.toLong(), widgetTaskRow(context, id, metadata, task))

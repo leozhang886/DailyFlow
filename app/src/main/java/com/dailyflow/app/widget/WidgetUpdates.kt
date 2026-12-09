@@ -24,7 +24,10 @@ object WidgetUpdates {
     fun request(context: Context) {
         (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         if (!hasWidgets(context)) return
-        WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, ExistingWorkPolicy.KEEP,
+        // The native renderer reads a snapshot per publication, so preserve a newer request
+        // that arrives while a publication is already running.
+        val policy = if (usesK80NativeWidget()) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
+        WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, policy,
             OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build())
     }
     fun schedule(context: Context) {
@@ -40,13 +43,20 @@ object WidgetUpdates {
         return AppWidgetManager.getInstance(context).getAppWidgetIds(ComponentName(context, DailyTaskWidgetReceiver::class.java))
             .map { glance.getGlanceIdBy(it) }
     }
-    suspend fun refreshAll(context: Context, update: suspend (androidx.glance.GlanceId) -> Unit = { DailyTaskWidget().update(context, it) }) {
+    suspend fun refreshAll(
+        context: Context,
+        update: suspend (androidx.glance.GlanceId) -> Unit = { id ->
+            if (usesK80NativeWidget()) {
+                K80NativeWidget.update(context, GlanceAppWidgetManager(context).getAppWidgetId(id))
+            } else DailyTaskWidget().update(context, id)
+        },
+    ) {
         (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         // Resolve bound receiver IDs directly; do not depend on Glance's provider-name cache.
         val ids = placedIds(context)
         refreshWidgetInstances(ids) { id ->
             update(id)
-            WidgetTaskCollection.invalidate(context, glanceId = id)
+            if (!usesK80NativeWidget()) WidgetTaskCollection.invalidate(context, glanceId = id)
         }
         if (ids.isNotEmpty()) scheduleBoundary(context)
     }

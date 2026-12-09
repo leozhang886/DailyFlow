@@ -1,6 +1,8 @@
 package com.dailyflow.app.widget
 
 import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -290,8 +292,31 @@ internal fun widgetTaskMetadata(task: com.dailyflow.app.domain.TaskOccurrence): 
 class DailyTaskWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = DailyTaskWidget()
     override fun onUpdate(context: Context, manager: android.appwidget.AppWidgetManager, ids: IntArray) {
-        super.onUpdate(context, manager, ids); WidgetUpdates.schedule(context)
+        if (!usesK80NativeWidget()) super.onUpdate(context, manager, ids)
+        WidgetUpdates.schedule(context)
     }
-    override fun onEnabled(context: Context) { super.onEnabled(context); WidgetUpdates.schedule(context) }
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        manager: android.appwidget.AppWidgetManager,
+        id: Int,
+        options: Bundle,
+    ) {
+        if (usesK80NativeWidget()) WidgetUpdates.request(context)
+        else super.onAppWidgetOptionsChanged(context, manager, id, options)
+    }
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == K80NativeWidget.REFRESH) {
+            val id = intent.getIntExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 0)
+            if (usesK80NativeWidget() && id > 0 && WidgetClickIntents.belongsToProvider(context, id)) {
+                WidgetUpdates.request(context)
+            }
+            return
+        }
+        super.onReceive(context, intent)
+    }
+    override fun onEnabled(context: Context) {
+        if (!usesK80NativeWidget()) super.onEnabled(context)
+        WidgetUpdates.schedule(context)
+    }
     override fun onDisabled(context: Context) { super.onDisabled(context); WidgetUpdates.cancel(context) }
 }
