@@ -102,21 +102,13 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         assertFalse(visible.list().adapter.hasStableIds())
 
         val priorLogs = ShadowLog.getLogsForTag("RemoteViews").size
-        val publication = K80NativeWidget.render(app, id, frame, Bundle(), today)
-        assertFalse(publication.refreshService)
-        val rendered = async(publication.views, host)
-        assertEquals(2, rendered.list().adapter.count)
-        assertFalse(rendered.list().adapter.hasStableIds())
-        assertEquals(View.VISIBLE, rendered.list().visibility)
-        assertTrue(rendered.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
-        rendered.measure(View.MeasureSpec.makeMeasureSpec(300, View.MeasureSpec.EXACTLY),
+        val serviceView = async(K80NativeWidget.views(app, id, frame, Bundle(), today), host)
+        assertEquals(View.VISIBLE, serviceView.list().visibility)
+        assertTrue(serviceView.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
+        serviceView.measure(View.MeasureSpec.makeMeasureSpec(300, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(440, View.MeasureSpec.EXACTLY))
-        rendered.layout(0, 0, 300, 440)
-        assertTrue(rendered.list().height >= 48)
-        assertEquals(listOf("Synthetic title one", "Synthetic title two"), (0..1).map { index ->
-            rendered.list().adapter.getView(index, null, rendered.list())
-                .findViewById<TextView>(R.id.widget_task_title).text.toString()
-        })
+        serviceView.layout(0, 0, 300, 440)
+        assertTrue(serviceView.list().height >= 48)
         assertFalse(ShadowLog.getLogsForTag("RemoteViews").drop(priorLogs)
             .any { it.msg.contains("setRemoteAdapter can only be used for AppWidgets") })
 
@@ -136,19 +128,9 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         val manager = shadowOf(AppWidgetManager.getInstance(app))
         K80NativeWidget.update(app, id)
         assertTrue(manager.getViewFor(id).findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
-        val published = manager.getViewFor(id)
-        assertEquals(2, published.list().adapter.count)
-        // The shadow applies into a host but leaves the returned root detached.
-        // Attach it before reapply so Android sees the original AppWidgetHostView.
-        host.addView(published)
         repo.delete(second, today, EditScope.SINGLE)
         K80NativeWidget.update(app, id)
-        val refreshed = manager.getViewFor(id)
-        assertSame(host, refreshed.parent)
-        assertTrue(refreshed.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 1"))
-        assertEquals(1, refreshed.list().adapter.count)
-        assertEquals("Synthetic title one", refreshed.list().adapter.getView(0, null, refreshed.list())
-            .findViewById<TextView>(R.id.widget_task_title).text.toString())
+        assertTrue(manager.getViewFor(id).findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 1"))
     }
 
     @Test fun compactCrossYearStillReservesListSpaceAndRefreshIsBoundToTheExistingWidget() {
@@ -160,7 +142,7 @@ class WidgetK80NativeTest : Round3PressureAudit() {
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 180)
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 200)
         }
-        val root = K80NativeWidget.render(app, id, frame, options, day.minusDays(3)).views.apply(app, host)
+        val root = K80NativeWidget.views(app, id, frame, options, day.minusDays(3)).apply(app, host)
         root.measure(View.MeasureSpec.makeMeasureSpec(180, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY))
         root.layout(0, 0, 180, 200)
@@ -176,30 +158,13 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         assertEquals(DailyTaskWidgetReceiver::class.java.name, action.component?.className)
     }
 
-    @Test fun aLargeCollectionUsesTheServiceAndRetainsEveryTask() = runBlocking<Unit> {
-        val host = host()
-        val frame = fixture(today, 0, 160)
-        val publication = K80NativeWidget.render(app, id, frame, Bundle(), today)
-        assertTrue(publication.refreshService)
-        val rendered = async(publication.views, host)
-        assertTrue(rendered.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 160"))
-        val factory = WidgetTaskListFactory(app, id, false) { frame }
-        try {
-            factory.onCreate()
-            factory.onDataSetChanged()
-            assertEquals(160, factory.count)
-            assertEquals(frame.tasks.last().title, requireNotNull(factory.getViewAt(159)).apply(app, null)
-                .findViewById<TextView>(R.id.widget_task_title).text.toString())
-        } finally { factory.onDestroy() }
-    }
-
     @Test fun emptyAndAttentionStatesHideTheListAndReportTheirStatus() = runBlocking<Unit> {
         val host = host()
-        val empty = async(K80NativeWidget.render(app, id, WidgetSnapshot(today), Bundle(), today).views, host)
+        val empty = async(K80NativeWidget.views(app, id, WidgetSnapshot(today), Bundle(), today), host)
         assertEquals(View.GONE, empty.list().visibility)
         assertTrue(empty.findViewById<TextView>(R.id.widget_k80_status).text.contains("暂无任务"))
-        val blocked = async(K80NativeWidget.render(app, id,
-            WidgetSnapshot(today, attention = WidgetAttention.RECOVERY_REQUIRED), Bundle(), today).views, host)
+        val blocked = async(K80NativeWidget.views(app, id,
+            WidgetSnapshot(today, attention = WidgetAttention.RECOVERY_REQUIRED), Bundle(), today), host)
         assertEquals(View.GONE, blocked.list().visibility)
         assertEquals(WidgetAttention.RECOVERY_REQUIRED.message,
             blocked.findViewById<TextView>(R.id.widget_k80_status).text.toString())

@@ -28,14 +28,10 @@ internal object K80NativeWidget {
             app.widgetStates.observeDate(today).first { !it.loading }
         }) { "Native widget snapshot timed out" }
         val manager = AppWidgetManager.getInstance(context)
-        val publication = render(context, id, frame, manager.getAppWidgetOptions(id), today)
-        manager.updateAppWidget(id, publication.views)
-        if (publication.refreshService) WidgetTaskCollection.invalidate(context, id)
+        manager.updateAppWidget(id, views(context, id, frame, manager.getAppWidgetOptions(id), today))
     }
 
-    internal data class Publication(val views: RemoteViews, val refreshService: Boolean)
-
-    internal fun render(context: Context, id: Int, frame: WidgetSnapshot, options: Bundle, today: LocalDate): Publication {
+    internal fun views(context: Context, id: Int, frame: WidgetSnapshot, options: Bundle, today: LocalDate): RemoteViews {
         val healthy = !frame.loading && !frame.error && frame.attention == null
         val hasTasks = healthy && frame.tasks.isNotEmpty()
         val scale = context.resources.configuration.fontScale
@@ -44,11 +40,11 @@ internal object K80NativeWidget {
         val tightHeight = scale >= 2.5f && options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 280) < 260
         val showMetadata = !narrow && scale < 1.6f &&
             options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 280) >= 360
-        val result = RemoteViews(context.packageName, R.layout.widget_k80_native)
-        // Submit the same snapshot for the header and collection in a single top-level update.
-        val refreshService = hasTasks && WidgetTaskCollection.bind(
-            result, context, id, showMetadata, frame.tasks, k80Compatibility = true, singleLayout = true,
-        )
+        val result = if (hasTasks) {
+            // The ListView adapter action belongs to this outer RemoteViews, never to an added child.
+            WidgetTaskCollection.views(context, id, showMetadata, frame.tasks, k80Compatibility = true,
+                rootLayout = R.layout.widget_k80_native)
+        } else RemoteViews(context.packageName, R.layout.widget_k80_native)
 
         val date = frame.date
         val weekday = "周" + listOf("一", "二", "三", "四", "五", "六", "日")[date.dayOfWeek.value - 1]
@@ -89,7 +85,7 @@ internal object K80NativeWidget {
             Intent(context, DailyTaskWidgetReceiver::class.java).setAction(REFRESH)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        result.apply {
+        return result.apply {
             setTextViewText(R.id.widget_k80_date, dateText)
             setContentDescription(R.id.widget_k80_date, "$date $weekday")
             setTextViewText(R.id.widget_k80_summary, summary)
@@ -109,6 +105,5 @@ internal object K80NativeWidget {
             setOnClickPendingIntent(R.id.widget_k80_date, home)
             setOnClickPendingIntent(R.id.widget_k80_open, home)
         }
-        return Publication(result, refreshService)
     }
 }
