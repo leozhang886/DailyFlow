@@ -4,12 +4,10 @@ import android.appwidget.AppWidgetHostView
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProviderInfo
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Looper
 import android.view.View
-import android.widget.ListView
 import android.widget.RemoteViews
 import android.widget.TextView
 import com.dailyflow.app.R
@@ -116,7 +114,7 @@ class WidgetDiagnosticHostTest : Round3PressureAudit() {
         assertFalse(app.databaseWasInitialized)
     }
 
-    @Test fun realRoomSnapshotRendersZeroOneFiveTwentyAndSixtyFour() = runBlocking<Unit> {
+    @Test fun realRoomSnapshotUsesServiceForZeroOneTwoFiveTwentyAndSixtyFour() = runBlocking<Unit> {
         val id = 8913
         val host = host(id)
         val sample = journal.begin(id, "host_test")
@@ -124,50 +122,43 @@ class WidgetDiagnosticHostTest : Round3PressureAudit() {
         val note = "SYNTHETIC PRIVATE NOTE"
         val title = "SYNTHETIC PRIVATE TASK"
         var made = 0
-        for (count in listOf(0, 1, 5, 20, 64)) {
+        for (count in listOf(0, 1, 2, 5, 20, 64)) {
             for (n in made + 1..count) repo.create("$title $n", note, today)
             made = count
             val frame = requireNotNull(diagnosticSnapshot(app, today))
             assertEquals(count, frame.tasks.size)
             val panel = diagnosticPanel(app, sample, frame, today)
             val root = transport(panel.views, host)
-            assertTrue(root.findViewById<TextView>(R.id.diagnostic_real_label).text.contains("$count 条"))
+            val label = root.findViewById<TextView>(R.id.diagnostic_real_label).text
+            assertTrue(label.contains("$count 条"))
             if (count == 0) {
                 assertEquals(DiagnosticTransport.NONE, panel.real)
-            } else if (panel.real == DiagnosticTransport.INLINE) {
-                assertTrue(Build.VERSION.SDK_INT >= 31)
-                assertTrue(requireNotNull(panel.inlineParcelBytes) <= DIAGNOSTIC_INLINE_BYTE_BUDGET)
-                val list = root.findViewById<ListView>(R.id.diagnostic_real)
-                assertEquals(count, list.adapter.count)
-                assertFalse(list.adapter.hasStableIds())
-                val row = list.adapter.getView(count - 1, null, list).findViewById<TextView>(rowText)
-                assertEquals("$title $count", row.text.toString())
-                if (count == 64) {
-                    root.measure(View.MeasureSpec.makeMeasureSpec(280, View.MeasureSpec.EXACTLY),
-                        View.MeasureSpec.makeMeasureSpec(430, View.MeasureSpec.EXACTLY))
-                    root.layout(0, 0, 280, 430)
-                    repeat(130) { list.scrollListBy(40) }
-                    assertEquals(63, list.lastVisiblePosition)
-                }
+                assertFalse(label.contains("服务对照"))
             } else {
                 assertEquals(DiagnosticTransport.SERVICE, panel.real)
-                if (Build.VERSION.SDK_INT >= 31) {
-                    val bytes = requireNotNull(panel.inlineParcelBytes)
-                    assertTrue("Unexpected fallback for API ${Build.VERSION.SDK_INT}, $count rows, $bytes bytes",
-                        count > 5 && bytes > DIAGNOSTIC_INLINE_BYTE_BUDGET)
-                }
+                assertTrue(label.contains("服务对照"))
                 val service = Robolectric.buildService(WidgetDiagnosticService::class.java).create().get()
                 val factory = FactoryBinder(service, diagnosticServiceIntent(app, sample, DiagnosticProbe.REAL))
                 try {
                     factory.refresh()
                     assertEquals(count, factory.count())
                     assertFalse(factory.stable())
-                    assertEquals("$title $count",
-                        (requireNotNull(factory.row(count - 1)).apply(app, null) as TextView).text.toString())
+                    for (index in 0 until count) {
+                        val row = requireNotNull(factory.row(index)).apply(app, null)
+                        assertEquals("$title ${index + 1}", row.findViewById<TextView>(rowText).text.toString())
+                    }
+                    assertNull(factory.row(count))
+                    if (count == 2) {
+                        val report = journal.report(intArrayOf(id))
+                        assertTrue(report.contains("REAL GET_COUNT value=2"))
+                        assertTrue(report.contains("REAL ROW_RETURNED value=1"))
+                    }
                 } finally { factory.destroy() }
             }
         }
         val report = journal.report(intArrayOf(id))
+        assertTrue(report.contains("REAL ROW_RETURNED value=63"))
+        assertTrue(report.contains("REAL ROW_MISSING value=64"))
         assertFalse(report.contains(title))
         assertFalse(report.contains(note))
         assertEquals(64, repo.observeDay(today).first().size)
@@ -192,8 +183,18 @@ class WidgetDiagnosticHostTest : Round3PressureAudit() {
         val binder = FactoryBinder(service, diagnosticServiceIntent(app, initialOne, DiagnosticProbe.FIXED))
         binder.refresh()
         assertEquals(5, binder.count())
+        val realBinder = FactoryBinder(service, diagnosticServiceIntent(app, initialOne, DiagnosticProbe.REAL))
+        realBinder.refresh()
+        assertEquals(1, realBinder.count())
+        assertEquals("Synthetic refresh task", requireNotNull(realBinder.row(0)).apply(app, null)
+            .findViewById<TextView>(rowText).text.toString())
+        assertEquals(5, binder.count())
+        realBinder.destroy()
         val reportOne = journal.report(intArrayOf(one))
         assertTrue(reportOne, reportOne.contains("Factory callback recorded"))
+        assertTrue(reportOne.contains("REAL REMOTE_VIEWS_BUILT value=1 SERVICE"))
+        assertTrue(reportOne.contains("REAL REFRESH_REQUESTED"))
+        assertFalse(reportOne.contains("Synthetic refresh task"))
         assertTrue(journal.report(intArrayOf(two)).contains("Factory has not been invoked"))
         repo.delete(task, today, EditScope.SINGLE)
         publishDiagnostics(app, intArrayOf(one), "resize")

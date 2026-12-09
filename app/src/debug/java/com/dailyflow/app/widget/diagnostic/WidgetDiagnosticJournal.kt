@@ -15,11 +15,11 @@ import java.util.UUID
 internal data class DiagnosticSample(val widgetId: Int, val token: String)
 
 internal enum class DiagnosticProbe { PANEL, FIXED, REAL }
-internal enum class DiagnosticTransport { NONE, SERVICE, INLINE }
+internal enum class DiagnosticTransport { NONE, SERVICE }
 
 internal enum class DiagnosticEvent {
     PROVIDER_UPDATE, SNAPSHOT_READ, SNAPSHOT_READY, SNAPSHOT_BLOCKED, SNAPSHOT_TIMEOUT,
-    REMOTE_VIEWS_BUILT, PAYLOAD_BYTES, UPDATE_SUBMITTED, REFRESH_REQUESTED, SERVICE_CREATED,
+    REMOTE_VIEWS_BUILT, UPDATE_SUBMITTED, REFRESH_REQUESTED, SERVICE_CREATED,
     FACTORY_REQUESTED, FACTORY_CREATED, FACTORY_REFRESHED, GET_COUNT, ROW_REQUESTED,
     ROW_RETURNED, ROW_MISSING, FACTORY_DESTROYED, ERROR,
 }

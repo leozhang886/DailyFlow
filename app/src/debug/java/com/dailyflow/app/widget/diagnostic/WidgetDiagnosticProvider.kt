@@ -7,11 +7,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.Parcel
 import android.widget.RemoteViews
-import androidx.annotation.RequiresApi
 import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.R
 import com.dailyflow.app.widget.WidgetSnapshot
@@ -105,9 +102,6 @@ internal suspend fun publishDiagnostics(context: Context, ids: IntArray, reason:
             journal.trace(sample, DiagnosticProbe.PANEL, DiagnosticEvent.REMOTE_VIEWS_BUILT, detail = "static")
             journal.trace(sample, DiagnosticProbe.FIXED, DiagnosticEvent.REMOTE_VIEWS_BUILT, 5, DiagnosticTransport.SERVICE.name)
             journal.trace(sample, DiagnosticProbe.REAL, DiagnosticEvent.REMOTE_VIEWS_BUILT, frame?.tasks?.size, panel.real.name)
-            panel.inlineParcelBytes?.let {
-                journal.trace(sample, DiagnosticProbe.REAL, DiagnosticEvent.PAYLOAD_BYTES, it)
-            }
             try {
                 manager.updateAppWidget(sample.widgetId, panel.views)
             } catch (error: RuntimeException) {
@@ -135,12 +129,7 @@ internal suspend fun diagnosticSnapshot(context: Context, date: LocalDate): Widg
         (context.applicationContext as DailyFlowApplication).widgetStates.observeDate(date).first { !it.loading }
     }
 
-internal const val DIAGNOSTIC_INLINE_BYTE_BUDGET = 128 * 1024
-internal data class DiagnosticPanel(
-    val views: RemoteViews,
-    val real: DiagnosticTransport,
-    val inlineParcelBytes: Int?,
-)
+internal data class DiagnosticPanel(val views: RemoteViews, val real: DiagnosticTransport)
 
 @Suppress("DEPRECATION")
 internal fun diagnosticPanel(
@@ -167,48 +156,13 @@ internal fun diagnosticPanel(
         frame.error || frame.attention != null -> "当前不可读"
         else -> "${frame.tasks.size} 条"
     }
-    var real = DiagnosticTransport.NONE
-    var inlineParcelBytes: Int? = null
-    if (frame != null && !frame.error && frame.attention == null && frame.tasks.isNotEmpty()) {
-        if (Build.VERSION.SDK_INT >= 31) inlineParcelBytes = DiagnosticInlineRows.bind(views, context, frame)
-        real = if (inlineParcelBytes != null && inlineParcelBytes <= DIAGNOSTIC_INLINE_BYTE_BUDGET) {
-            DiagnosticTransport.INLINE
-        } else {
-            views.setRemoteAdapter(R.id.diagnostic_real, diagnosticServiceIntent(context, sample, DiagnosticProbe.REAL))
-            DiagnosticTransport.SERVICE
-        }
-    }
-    val transport = when (real) {
-        DiagnosticTransport.NONE -> ""
-        DiagnosticTransport.INLINE -> " · 直传"
-        DiagnosticTransport.SERVICE -> " · 服务"
-    }
+    val real = if (frame != null && !frame.error && frame.attention == null && frame.tasks.isNotEmpty()) {
+        views.setRemoteAdapter(R.id.diagnostic_real, diagnosticServiceIntent(context, sample, DiagnosticProbe.REAL))
+        DiagnosticTransport.SERVICE
+    } else DiagnosticTransport.NONE
+    val transport = if (real == DiagnosticTransport.SERVICE) " · 服务对照" else ""
     views.setTextViewText(R.id.diagnostic_real_label, "C · $date · $status$transport")
-    return DiagnosticPanel(views, real, inlineParcelBytes)
-}
-
-@RequiresApi(31)
-private object DiagnosticInlineRows {
-    private const val MAX_ROWS = 128
-
-    @Suppress("DEPRECATION")
-    fun bind(views: RemoteViews, context: Context, frame: WidgetSnapshot): Int? {
-        if (frame.tasks.size > MAX_ROWS) return null
-        val builder = RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(1)
-        frame.tasks.forEachIndexed { index, task ->
-            builder.addItem(index.toLong(), diagnosticRow(context, task.title))
-        }
-        val items = builder.build()
-        val parcel = Parcel.obtain()
-        try {
-            items.writeToParcel(parcel, 0)
-            val bytes = parcel.dataSize()
-            if (bytes <= DIAGNOSTIC_INLINE_BYTE_BUDGET) views.setRemoteAdapter(R.id.diagnostic_real, items)
-            return bytes
-        } finally {
-            parcel.recycle()
-        }
-    }
+    return DiagnosticPanel(views, real)
 }
 
 internal fun diagnosticServiceIntent(context: Context, sample: DiagnosticSample, probe: DiagnosticProbe): Intent =
