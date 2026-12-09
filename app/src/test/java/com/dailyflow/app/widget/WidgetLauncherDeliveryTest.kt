@@ -215,4 +215,56 @@ class WidgetLauncherDeliveryTest : Round3PressureAudit() {
             assertFalse(recreated.hasStableIds())
         } finally { recreated.onDestroy() }
     }
+
+    @Test fun WIDGET_K80_01_compatibilityMatchesOnlyTheObservedDebugConfiguration() {
+        assertTrue(shouldUseK80CompatibilityService(true, 37, "Xiaomi", "24122RKC7C"))
+        assertFalse(shouldUseK80CompatibilityService(false, 37, "Xiaomi", "24122RKC7C"))
+        assertFalse(shouldUseK80CompatibilityService(true, 36, "Xiaomi", "24122RKC7C"))
+        assertFalse(shouldUseK80CompatibilityService(true, 38, "Xiaomi", "24122RKC7C"))
+        assertFalse(shouldUseK80CompatibilityService(true, 37, "Xiaomi", "24122RKC7G"))
+        assertFalse(shouldUseK80CompatibilityService(true, 37, "Another Manufacturer", "24122RKC7C"))
+    }
+
+    @Test fun WIDGET_K80_02_compatibilityUsesTheOriginalFactoryAndFreshRows() = runBlocking<Unit> {
+        val id = 8208
+        val repo = RoomTaskRepository(app.database)
+        val first = repo.create("Synthetic original widget 1", "", today)
+        val second = repo.create("Synthetic original widget 2", "", today)
+        val frame = state()
+        assertEquals(listOf(first, second), frame.tasks.map { it.taskId })
+        val host = bind(id)
+        val direct = WidgetTaskCollection.views(app, id, false, frame.tasks)
+            .apply(app, host).findViewById<ListView>(R.id.widget_task_list)
+        assertEquals(2, direct.adapter?.count)
+        val compatibility = WidgetTaskCollection.views(app, id, false, frame.tasks, k80Compatibility = true)
+            .apply(app, host).findViewById<ListView>(R.id.widget_task_list)
+        assertEquals(0, compatibility.adapter?.count ?: 0)
+
+        val legacy = WidgetTaskCollection.adapterIntent(app, id, false)
+        val request = WidgetTaskCollection.adapterIntent(app, id, false, k80Compatibility = true)
+        assertEquals(legacy.component, request.component)
+        assertEquals(legacy.data?.pathSegments, request.data?.pathSegments)
+        assertNotEquals(legacy.data, request.data)
+        assertEquals("k80-android17", request.data?.getQueryParameter("transport"))
+
+        val service = Robolectric.buildService(WidgetTaskListService::class.java).create().get()
+        val factory = service.onGetViewFactory(request)
+        fun title(position: Int) = requireNotNull(factory.getViewAt(position)).apply(app, null)
+            .findViewById<TextView>(R.id.widget_task_title).text.toString()
+        try {
+            factory.onCreate()
+            factory.onDataSetChanged()
+            assertFalse(factory.hasStableIds())
+            assertEquals(2, factory.count)
+            assertEquals("Synthetic original widget 1", title(0))
+            assertEquals("Synthetic original widget 2", title(1))
+            repo.delete(first, today, EditScope.SINGLE)
+            factory.onDataSetChanged()
+            assertEquals(1, factory.count)
+            assertEquals("Synthetic original widget 2", title(0))
+            assertNull(factory.getViewAt(1))
+        } finally {
+            factory.onDestroy()
+        }
+    }
 }

@@ -12,6 +12,7 @@ import android.widget.RemoteViews
 import android.widget.RemoteViewsService
 import androidx.glance.GlanceId
 import androidx.glance.appwidget.GlanceAppWidgetManager
+import com.dailyflow.app.BuildConfig
 import com.dailyflow.app.DailyFlowApplication
 import com.dailyflow.app.R
 import com.dailyflow.app.domain.TaskOccurrence
@@ -20,10 +21,23 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal fun shouldUseK80CompatibilityService(
+    debug: Boolean,
+    sdk: Int,
+    manufacturer: String,
+    model: String,
+): Boolean = debug && sdk == 37 && manufacturer.equals("Xiaomi", ignoreCase = true) && model == "24122RKC7C"
+
 internal object WidgetTaskCollection {
-    fun adapterIntent(context: Context, id: Int, metadata: Boolean): Intent =
-        Intent(context, WidgetTaskListService::class.java).setData(Uri.Builder().scheme("dailyflow")
-            .authority("widget-collection").appendPath(id.toString()).appendPath(if (metadata) "detailed" else "compact").build())
+    fun adapterIntent(context: Context, id: Int, metadata: Boolean, k80Compatibility: Boolean = false): Intent {
+        val uri = Uri.Builder().scheme("dailyflow").authority("widget-collection")
+            .appendPath(id.toString()).appendPath(if (metadata) "detailed" else "compact")
+        if (k80Compatibility) {
+            // Keep this test delivery separate from any adapter the launcher cached before the update.
+            uri.appendQueryParameter("transport", "k80-android17")
+        }
+        return Intent(context, WidgetTaskListService::class.java).setData(uri.build())
+    }
 
     @Suppress("DEPRECATION") // On-demand rows remain available on older hosts and for large collections.
     fun views(
@@ -31,10 +45,13 @@ internal object WidgetTaskCollection {
         id: Int,
         metadata: Boolean,
         tasks: List<TaskOccurrence> = emptyList(),
+        k80Compatibility: Boolean = shouldUseK80CompatibilityService(
+            BuildConfig.DEBUG, Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.MODEL,
+        ),
     ): RemoteViews = RemoteViews(context.packageName, R.layout.widget_task_list).apply {
-        val inline = Build.VERSION.SDK_INT >= 31 && id > 0 &&
+        val inline = !k80Compatibility && Build.VERSION.SDK_INT >= 31 && id > 0 &&
             WidgetInlineCollection.bind(this, context, id, metadata, tasks)
-        if (!inline) setRemoteAdapter(R.id.widget_task_list, adapterIntent(context, id, metadata))
+        if (!inline) setRemoteAdapter(R.id.widget_task_list, adapterIntent(context, id, metadata, k80Compatibility))
         val mutable = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val template = PendingIntent.getBroadcast(context, 0, WidgetClickIntents.rowTemplate(context, id),
             PendingIntent.FLAG_UPDATE_CURRENT or mutable)

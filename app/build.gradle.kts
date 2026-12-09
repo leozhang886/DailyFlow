@@ -16,7 +16,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
-        debug { versionNameSuffix = "-widget-diagnostic-service" }
+        debug { versionNameSuffix = "-widget-k80-compat" }
         release {
             isDebuggable = false
             isMinifyEnabled = false
