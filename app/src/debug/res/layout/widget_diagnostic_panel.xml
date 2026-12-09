@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="12dp" android:background="#F2F5FE">
+    <TextView android:id="@+id/diagnostic_open" style="@style/WidgetDiagnosticLabel"
+        android:layout_height="40dp" android:gravity="center_vertical" android:textStyle="bold"
+        android:textSize="16sp" android:text="@string/widget_diagnostic_open" />
+    <TextView style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_a" android:textStyle="bold" />
+    <TextView android:id="@+id/diagnostic_static_1" style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_static_1" />
+    <TextView android:id="@+id/diagnostic_static_2" style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_static_2" />
+    <TextView android:id="@+id/diagnostic_static_3" style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_static_3" />
+    <TextView android:id="@+id/diagnostic_static_4" style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_static_4" />
+    <TextView android:id="@+id/diagnostic_static_5" style="@style/WidgetDiagnosticLabel" android:text="@string/widget_diagnostic_static_5" />
+    <TextView android:id="@+id/diagnostic_fixed_label" style="@style/WidgetDiagnosticLabel"
+        android:layout_marginTop="6dp" android:textStyle="bold" android:text="@string/widget_diagnostic_b" />
+    <ListView android:id="@+id/diagnostic_fixed" android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:background="#FFFFFF" android:divider="@android:color/transparent"
+        android:importantForAccessibility="yes" />
+    <TextView android:id="@+id/diagnostic_real_label" style="@style/WidgetDiagnosticLabel"
+        android:layout_marginTop="6dp" android:textStyle="bold" android:text="@string/widget_diagnostic_c" />
+    <ListView android:id="@+id/diagnostic_real" android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:background="#FFFFFF" android:divider="@android:color/transparent"
+        android:importantForAccessibility="yes" />
+</LinearLayout>

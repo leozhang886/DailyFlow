@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/diagnostic_row_title" style="@style/WidgetDiagnosticLabel"
+    android:minHeight="22dp" android:gravity="center_vertical" android:paddingHorizontal="6dp" />

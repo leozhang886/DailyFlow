@@ -16,6 +16,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
+        debug { versionNameSuffix = "-widget-diagnostic" }
         release {
             isDebuggable = false
             isMinifyEnabled = false

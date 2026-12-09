@@ -141,6 +141,7 @@ internal fun BackupSettingsHost(app:DailyFlowApplication?,content: @Composable (
                     TextButton(onClick=back){Text("返回")};Text(if(page==0)"设置" else "数据管理",style=MaterialTheme.typography.headlineSmall)
                     NoticeCard("任务与备份只在本地处理。备份包含个人内容，请妥善保存。")
                     Button(onClick={page++},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag(if(page==0)"openDataManagement" else "openBackupRestore")){Text(if(page==0)"数据管理" else "数据备份与恢复")}
+                    if(page==0)WidgetDiagnosticEntry()
                     if(page==1)OutlinedButton(onClick={page=3},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("openCalendarData")){Text("年度日历数据")}
                 }}
             }
