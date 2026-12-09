@@ -26,7 +26,7 @@ class ReminderDatabaseTest {
     @Before fun start() { db = Room.inMemoryDatabaseBuilder(ctx, DailyFlowDatabase::class.java).build() }
     @After fun close() { db.close() }
     private fun dump(sqlite: androidx.sqlite.db.SupportSQLiteDatabase, table: String): List<List<String?>> =
-        sqlite.query("SELECT * FROM $table").use { c -> buildList<List<String?>> { while (c.moveToNext()) add((0 until c.columnCount).map { if(c.isNull(it)) null else c.getString(it) }) } }
+        sqlite.query(com.dailyflow.app.backup.BackupSchema.v5Tables.single{it.name==table}.selectSql).use { c -> buildList<List<String?>> { while (c.moveToNext()) add((0 until c.columnCount).map { if(c.isNull(it)) null else c.getString(it) }) } }
 
     @Test fun populatedV4FileUpgradesWithoutLosingAnyOldColumn() = runBlocking {
         val name = "reminder-v4-upgrade.db"
@@ -54,7 +54,7 @@ class ReminderDatabaseTest {
             old.version=4
         }
         db.close();db=DailyFlowDatabase.open(ctx,name)
-        assertEquals(5,db.openHelper.writableDatabase.version)
+        assertEquals(7,db.openHelper.writableDatabase.version)
         before.forEach{(table,rows)->assertEquals(table,rows,dump(db.openHelper.readableDatabase,table))}
         assertTrue(db.reminderDao().rules().isEmpty())
         assertTrue(db.reminderDao().overrides().isEmpty())

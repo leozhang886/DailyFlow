@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:padding="8dp" android:background="@color/widget_k80_surface">
+
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical">
+        <TextView android:id="@+id/widget_k80_date"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:includeFontPadding="false" android:maxLines="2" android:textSize="14sp"
+            android:textStyle="bold" android:textColor="@color/widget_list_ink" />
+        <ImageView android:id="@+id/widget_k80_refresh"
+            android:layout_width="48dp" android:layout_height="48dp" android:padding="12dp"
+            android:src="@drawable/ic_widget_refresh" android:tint="@color/widget_list_accent"
+            android:contentDescription="@string/widget_k80_refresh_label" />
+    </LinearLayout>
+
+    <TextView android:id="@+id/widget_k80_summary"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:includeFontPadding="false" android:maxLines="2" android:textSize="12sp"
+        android:textColor="@color/widget_list_muted" />
+    <ProgressBar android:id="@+id/widget_k80_progress" style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="4dp"
+        android:indeterminate="false" android:progressTint="@color/widget_list_accent"
+        android:importantForAccessibility="no" />
+    <TextView android:id="@+id/widget_k80_calendar"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:includeFontPadding="false" android:maxLines="1" android:textSize="11sp"
+        android:ellipsize="end" android:textColor="@color/widget_list_muted" android:visibility="gone" />
+
+    <ListView android:id="@id/widget_task_list"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:divider="@null" android:paddingTop="1dp" android:paddingBottom="1dp"
+        android:scrollbars="vertical" android:visibility="gone" />
+    <TextView android:id="@+id/widget_k80_status"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:gravity="center_vertical" android:textSize="13sp" android:textColor="@color/widget_list_muted" />
+
+    <LinearLayout android:id="@+id/widget_k80_pager" android:layout_width="match_parent"
+        android:layout_height="48dp" android:orientation="horizontal"
+        android:gravity="center_vertical" android:visibility="gone">
+        <TextView android:id="@+id/widget_k80_previous" android:layout_width="48dp"
+            android:layout_height="match_parent" android:gravity="center"
+            android:text="@string/widget_k80_previous_symbol" android:textSize="18sp"
+            android:textColor="@color/widget_list_accent"
+            android:contentDescription="@string/widget_k80_previous_page" />
+        <TextView android:id="@+id/widget_k80_range" android:layout_width="0dp"
+            android:layout_height="match_parent" android:layout_weight="1"
+            android:gravity="center" android:maxLines="2" android:textSize="11sp"
+            android:textColor="@color/widget_list_ink" />
+        <TextView android:id="@+id/widget_k80_next" android:layout_width="48dp"
+            android:layout_height="match_parent" android:gravity="center"
+            android:text="@string/widget_k80_next_symbol" android:textSize="18sp"
+            android:textColor="@color/widget_list_accent"
+            android:contentDescription="@string/widget_k80_next_page" />
+    </LinearLayout>
+
+    <TextView android:id="@+id/widget_k80_open"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:minHeight="32dp" android:gravity="center_vertical" android:includeFontPadding="false"
+        android:maxLines="1" android:textSize="12sp" android:textColor="@color/widget_list_accent"
+        android:text="@string/widget_k80_open_label" />
+</LinearLayout>

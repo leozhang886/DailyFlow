@@ -52,7 +52,7 @@ class PlanningComposeTest{
         compose.onNodeWithTag("exceptions_"+id).performClick();compose.waitUntil(10000){planner.exceptions.value.items.isNotEmpty()}
         compose.onNodeWithTag("recover_"+date).performClick();compose.onNodeWithTag("confirmRecovery").performClick()
         compose.waitUntil(10000){!planner.state.value.busy&&planner.state.value.confirmRecovery==null}
-        val row=runBlocking{app.repository.observeDay(date).first().single()};assertEquals("UI-重复管理",row.title);assertTrue(row.completed)
+        val row=runBlocking{app.repository.observeDay(date).first().single()};assertEquals("单日修改",row.title);assertTrue(row.completed);assertNull(runBlocking{app.database.taskDao().exception(id,date)})
     }
     @Test fun historyRowOpensCorrectCompletedDetails(){
         val past=date.minusDays(1);val id=runBlocking{app.repository.create("UI-历史任务","",past).also{app.repository.setCompleted(it,past,true)}}

@@ -56,7 +56,7 @@ class OrganizationPersistenceTest {
   val second=add("second");repo.moveTask("old",second,0,1)
   repo.updateTask("old",day,repo.loadDraft("old",day,EditScope.SINGLE)!!.copy(priority=Priority.LOW),EditScope.SINGLE)
   db.close();db=DailyFlowDatabase.open(ctx,name);repo=RoomTaskRepository(db)
-  assertEquals(listOf(second,"old"),rows().map{it.taskId});assertEquals(Priority.LOW,rows().single{it.taskId=="old"}.priority);assertTrue(rows().single{it.taskId=="old"}.completed)
+  assertEquals(listOf(second,"old"),rows().map{it.taskId});assertEquals(if(version==1)Priority.NORMAL else Priority.HIGH,rows().single{it.taskId=="old"}.priority);assertEquals(Priority.LOW,db.taskDao().exception("old",day)!!.priorityOverride);assertTrue(rows().single{it.taskId=="old"}.completed)
   assertEquals("override",rows(day.plusDays(1)).single().title)
  }
  @Test fun v1FileMigratesWithData()=runBlocking{upgrade(1)}

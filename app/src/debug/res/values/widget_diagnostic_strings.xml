@@ -1,0 +1,12 @@
+<resources>
+    <string name="widget_diagnostic_name">DailyFlow 诊断</string>
+    <string name="widget_diagnostic_open">诊断日志</string>
+    <string name="widget_diagnostic_a">A · 静态布局</string>
+    <string name="widget_diagnostic_b">B · 固定集合 / 等待数据</string>
+    <string name="widget_diagnostic_c">C · 真实任务 / 等待数据</string>
+    <string name="widget_diagnostic_static_1">STATIC TEST 01</string>
+    <string name="widget_diagnostic_static_2">STATIC TEST 02</string>
+    <string name="widget_diagnostic_static_3">STATIC TEST 03</string>
+    <string name="widget_diagnostic_static_4">STATIC TEST 04</string>
+    <string name="widget_diagnostic_static_5">STATIC TEST 05</string>
+</resources>

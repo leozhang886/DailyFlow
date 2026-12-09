@@ -62,6 +62,7 @@ class CoreComposeInteractionTest {
         compose.onNodeWithTag("editTask").performClick()
         compose.onNodeWithText("仅这一天").assertExists()
         compose.onNodeWithTag("confirmEditScope").performClick()
+        compose.waitUntil(10000) { model.interaction.value.page == TaskPage.EDITOR && !model.interaction.value.busy && model.interaction.value.editor != null }
         compose.onNodeWithTag("taskTitle").performTextClearance()
         compose.onNodeWithTag("taskTitle").performTextInput("UI-只改当天")
         compose.onNodeWithTag("saveTask").performClick()
@@ -88,21 +89,21 @@ class CoreComposeInteractionTest {
         create("UI-完成切换")
         compose.onNodeWithText("UI-完成切换").performClick()
         compose.onNodeWithTag("detailCompletion").performClick()
-        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == true }
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == true && model.completionPending.value.isEmpty() }
         compose.onNodeWithText("状态：已完成").assertIsDisplayed()
         compose.onNodeWithTag("detailCompletion").performClick()
-        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == false }
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == false && model.completionPending.value.isEmpty() }
         assertEquals(0, runBlocking { app.database.taskDao().dayStateCount() })
     }
     @Test fun entireSeriesDeleteRequiresExplicitChoice() {
         create("UI-整个系列", daily = true)
         compose.onNodeWithText("UI-整个系列").performClick()
         compose.onNodeWithTag("deleteTask").performClick()
-        compose.onNodeWithText("整个系列（包含历史）").performClick()
-        compose.onNodeWithText("整个系列及其历史完成记录将被删除，无法撤销。").assertExists()
+        compose.onNodeWithText("整个系列").performClick()
+        compose.onNodeWithText("将停止今后未完成的系列任务；历史和已完成记录保留。").assertExists()
         compose.onNodeWithTag("confirmDelete").performClick()
         compose.waitUntil(10000) { model.interaction.value.page == TaskPage.LIST && model.state.value.tasks.isEmpty() }
-        assertEquals(0, runBlocking { app.database.taskDao().taskCount() })
+        assertEquals(1,runBlocking{app.database.taskDao().taskCount()});assertNotNull(runBlocking{app.database.taskDao().tasksForOrdering().single().stoppedFrom})
     }
 
 }

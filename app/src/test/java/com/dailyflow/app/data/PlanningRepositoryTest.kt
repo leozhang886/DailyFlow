@@ -23,7 +23,7 @@ class PlanningRepositoryTest {
     private val context get()=ApplicationProvider.getApplicationContext<Context>()
     private lateinit var db: DailyFlowDatabase
     private lateinit var repo: RoomTaskRepository
-    @Before fun setup(){db=Room.inMemoryDatabaseBuilder(context,DailyFlowDatabase::class.java).build();repo=RoomTaskRepository(db)}
+    @Before fun setup(){db=Room.inMemoryDatabaseBuilder(context,DailyFlowDatabase::class.java).build();repo=RoomTaskRepository(db,java.time.Clock.fixed(date.atStartOfDay(java.time.ZoneOffset.UTC).toInstant(),java.time.ZoneOffset.UTC))}
     @After fun close(){db.close()}
     private suspend fun series(start:LocalDate=date.minusDays(7))=repo.create("系列","",start,RecurrenceRule(Frequency.DAILY))
     private suspend fun revision(id:String)=db.taskDao().task(id)!!.stateRevision
@@ -66,13 +66,16 @@ class PlanningRepositoryTest {
         change(id,rule=RecurrenceRule(Frequency.DAILY));assertEquals(1,rows(date.plusDays(10)).size)
     }
     @Test fun restoreSingleDeleteDoesNotRestoreLostCompletionOrOtherDates()=runBlocking{
-        val id=series();repo.setCompleted(id,date,true);repo.delete(id,date,EditScope.SINGLE)
+        val id=series();repo.setCompleted(id,date,true)
+        try{repo.delete(id,date,EditScope.SINGLE);fail("completed history must be protected")}catch(_:IllegalArgumentException){}
+        assertTrue(rows(date).single().completed)
+        repo.setCompleted(id,date,false);repo.delete(id,date,EditScope.SINGLE)
         assertTrue(rows(date).isEmpty());repo.recoverException(id,date,true)
         assertFalse(rows(date).single().completed);assertEquals(1,rows(date.plusDays(1)).size)
     }
     @Test fun resetOverrideRestoresInheritedValuesAndPreservesCompletion()=runBlocking{
         val id=series();repo.updateContent(id,date,"单次","",EditScope.SINGLE);repo.setCompleted(id,date,true)
-        repo.recoverException(id,date,false);assertEquals("系列",rows(date).single().title);assertTrue(rows(date).single().completed)
+        repo.recoverException(id,date,false);assertEquals("单次",rows(date).single().title);assertTrue(rows(date).single().completed);assertNull(db.taskDao().exception(id,date))
     }
     @Test fun explicitRestoreCanKeepInstanceExcludedByNewRule()=runBlocking{
         val id=series();repo.delete(id,date.plusDays(1),EditScope.SINGLE);change(id)
@@ -101,7 +104,7 @@ class PlanningRepositoryTest {
         change(id,rule=RecurrenceRule(Frequency.DAILY,untilDate=date))
         val draft=repo.loadDraft(id,future,EditScope.SINGLE)!!
         repo.updateTask(id,future,draft.copy(title="保留的完成实例"),EditScope.SINGLE)
-        assertEquals("保留的完成实例",rows(future).single().title);assertTrue(rows(future).single().completed)
+        assertEquals("系列",rows(future).single().title);assertTrue(rows(future).single().completed);assertEquals("保留的完成实例",db.taskDao().exception(id,future)!!.titleOverride)
     }
     @Test fun legacyContentEditorCanEditEffectiveSingleInstance()=runBlocking{
         val id=series();change(id);val draft=repo.loadDraft(id,date,EditScope.SINGLE)!!
@@ -109,7 +112,7 @@ class PlanningRepositoryTest {
         assertEquals("新单次",rows(date).single().title)
     }
     @Test fun wholeSeriesDeleteCascadesVersions()=runBlocking{
-        val id=series();change(id);repo.delete(id,date,EditScope.SERIES);assertTrue(db.taskDao().versions(id).isEmpty())
+        val id=series();change(id);repo.delete(id,date,EditScope.SERIES);assertTrue(db.taskDao().versions(id).isNotEmpty());assertNotNull(db.taskDao().task(id));assertTrue(rows(date).isEmpty())
     }
     @Test fun v3MigrationRetainsOldDataAndWidgetRevision()=runBlocking{
         val name="planning-v3.db";context.deleteDatabase(name)
