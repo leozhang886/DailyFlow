@@ -44,7 +44,7 @@ class WidgetK80NativeTest : Round3PressureAudit() {
     private val id = 8301
     private val today get() = LocalDate.now()
 
-    private fun host(): AppWidgetHostView {
+    private fun host(id: Int = this.id): AppWidgetHostView {
         val info = AppWidgetProviderInfo().apply {
             provider = ComponentName(app, DailyTaskWidgetReceiver::class.java)
             initialLayout = R.layout.widget_loading
@@ -102,13 +102,21 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         assertFalse(visible.list().adapter.hasStableIds())
 
         val priorLogs = ShadowLog.getLogsForTag("RemoteViews").size
-        val serviceView = async(K80NativeWidget.views(app, id, frame, Bundle(), today), host)
-        assertEquals(View.VISIBLE, serviceView.list().visibility)
-        assertTrue(serviceView.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
-        serviceView.measure(View.MeasureSpec.makeMeasureSpec(300, View.MeasureSpec.EXACTLY),
+        val publication = K80NativeWidget.render(app, id, frame, Bundle(), today)
+        assertFalse(publication.refreshService)
+        val rendered = async(publication.views, host)
+        assertEquals(2, rendered.list().adapter.count)
+        assertFalse(rendered.list().adapter.hasStableIds())
+        assertEquals(View.VISIBLE, rendered.list().visibility)
+        assertTrue(rendered.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
+        rendered.measure(View.MeasureSpec.makeMeasureSpec(300, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(440, View.MeasureSpec.EXACTLY))
-        serviceView.layout(0, 0, 300, 440)
-        assertTrue(serviceView.list().height >= 48)
+        rendered.layout(0, 0, 300, 440)
+        assertTrue(rendered.list().height >= 48)
+        assertEquals(listOf("Synthetic title one", "Synthetic title two"), (0..1).map { index ->
+            rendered.list().adapter.getView(index, null, rendered.list())
+                .findViewById<TextView>(R.id.widget_task_title).text.toString()
+        })
         assertFalse(ShadowLog.getLogsForTag("RemoteViews").drop(priorLogs)
             .any { it.msg.contains("setRemoteAdapter can only be used for AppWidgets") })
 
@@ -128,9 +136,19 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         val manager = shadowOf(AppWidgetManager.getInstance(app))
         K80NativeWidget.update(app, id)
         assertTrue(manager.getViewFor(id).findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 2"))
+        val published = manager.getViewFor(id)
+        assertEquals(2, published.list().adapter.count)
+        // The shadow applies into a host but leaves the returned root detached.
+        // Attach it before reapply so Android sees the original AppWidgetHostView.
+        host.addView(published)
         repo.delete(second, today, EditScope.SINGLE)
         K80NativeWidget.update(app, id)
-        assertTrue(manager.getViewFor(id).findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 1"))
+        val refreshed = manager.getViewFor(id)
+        assertSame(host, refreshed.parent)
+        assertTrue(refreshed.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 1"))
+        assertEquals(1, refreshed.list().adapter.count)
+        assertEquals("Synthetic title one", refreshed.list().adapter.getView(0, null, refreshed.list())
+            .findViewById<TextView>(R.id.widget_task_title).text.toString())
     }
 
     @Test fun compactCrossYearStillReservesListSpaceAndRefreshIsBoundToTheExistingWidget() {
@@ -142,7 +160,7 @@ class WidgetK80NativeTest : Round3PressureAudit() {
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 180)
             putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 200)
         }
-        val root = K80NativeWidget.views(app, id, frame, options, day.minusDays(3)).apply(app, host)
+        val root = K80NativeWidget.render(app, id, frame, options, day.minusDays(3)).views.apply(app, host)
         root.measure(View.MeasureSpec.makeMeasureSpec(180, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY))
         root.layout(0, 0, 180, 200)
@@ -158,13 +176,122 @@ class WidgetK80NativeTest : Round3PressureAudit() {
         assertEquals(DailyTaskWidgetReceiver::class.java.name, action.component?.className)
     }
 
+    @Test fun aLargeCollectionUsesTheServiceAndRetainsEveryTask() = runBlocking<Unit> {
+        val host = host()
+        val frame = fixture(today, 0, 160)
+        val publication = K80NativeWidget.render(app, id, frame, Bundle(), today)
+        assertTrue(publication.refreshService)
+        val rendered = async(publication.views, host)
+        assertTrue(rendered.findViewById<TextView>(R.id.widget_k80_summary).text.contains("0 / 160"))
+        val factory = WidgetTaskListFactory(app, id, false) { frame }
+        try {
+            factory.onCreate()
+            factory.onDataSetChanged()
+            assertEquals(160, factory.count)
+            assertEquals(frame.tasks.last().title, requireNotNull(factory.getViewAt(159)).apply(app, null)
+                .findViewById<TextView>(R.id.widget_task_title).text.toString())
+        } finally { factory.onDestroy() }
+    }
+
+    @Config(sdk = [31, 35])
+    @Test fun publishedRowsSurviveSizeChangesAndScrollToTheActualTail() = runBlocking<Unit> {
+        val compactHost = host()
+        val roomyId = id + 1
+        val roomyHost = host(roomyId)
+        val repo = RoomTaskRepository(app.database)
+        val sizes = listOf(180 to 200, 300 to 440)
+        var current = 0
+        for (count in listOf(0, 1, 2, 5, 20, 64)) {
+            ((current + 1)..count).forEach { index -> repo.create("Round3 synthetic row $index", "", today) }
+            current = count
+            val frame = app.widgetStates.observeDate(today).first { !it.loading }
+            assertEquals(count, frame.tasks.size)
+            for ((width, height) in sizes) {
+                val host = if (width < 240) compactHost else roomyHost
+                val widgetId = if (width < 240) id else roomyId
+                val options = Bundle().apply {
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, width)
+                    putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, height)
+                }
+                val publication = K80NativeWidget.render(app, widgetId, frame, options, today)
+                assertFalse(publication.refreshService)
+                val rootView = async(publication.views, host)
+                rootView.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                rootView.layout(0, 0, width, height)
+                val list = rootView.list()
+                if (count == 0) {
+                    assertEquals(View.GONE, list.visibility)
+                    assertEquals(View.VISIBLE, rootView.findViewById<View>(R.id.widget_k80_status).visibility)
+                } else {
+                    assertEquals(View.VISIBLE, list.visibility)
+                    assertTrue(list.height >= 40)
+                    assertEquals(count, list.adapter.count)
+                    assertFalse(list.adapter.hasStableIds())
+                    if (count >= 20) {
+                        repeat(120) { list.scrollListBy(48) }
+                        assertEquals(count - 1, list.lastVisiblePosition)
+                        assertEquals("Round3 synthetic row $count", list.getChildAt(list.childCount - 1)
+                            .findViewById<TextView>(R.id.widget_task_title).text.toString())
+                    }
+                }
+            }
+        }
+    }
+
+    @Config(sdk = [31, 35])
+    @Test fun inlineNativeRowsOpenCompleteRejectStaleAndUndoThroughTheRealReceiver() = runBlocking<Unit> {
+        val host = host()
+        val repo = RoomTaskRepository(app.database)
+        val first = repo.create("Clickable round3 task", "", today)
+        val other = repo.create("Untouched round3 task", "", today)
+        val main = shadowOf(Looper.getMainLooper())
+        suspend fun row(): View {
+            val frame = app.widgetStates.observeDate(today).first { !it.loading }
+            val root = async(K80NativeWidget.render(app, id, frame, Bundle(), today).views, host)
+            root.measure(View.MeasureSpec.makeMeasureSpec(240, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(280, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, 240, 280)
+            return requireNotNull(root.list().getChildAt(0))
+        }
+        suspend fun awaitCompleted(expected: Boolean) = withTimeout(8_000) {
+            while ((app.database.taskDao().dayState(first, today)?.completed == true) != expected) {
+                main.idle()
+                delay(20)
+            }
+        }
+        ClockWorkFixture(app).use {
+            val item = row()
+            assertTrue(item.findViewById<View>(R.id.widget_task_title).performClick())
+            main.idle()
+            assertEquals(first to today, WidgetNavigation.destination(requireNotNull(shadowOf(app).nextStartedActivity)))
+            val complete = item.findViewById<View>(R.id.widget_task_check)
+            assertTrue(complete.performClick())
+            awaitCompleted(true)
+            assertNull(shadowOf(app).nextStartedActivity)
+            assertTrue(complete.performClick())
+            withTimeout(8_000) {
+                while (!org.robolectric.shadows.ShadowToast.getTextOfLatestToast().orEmpty().contains("状态已更新")) {
+                    main.idle()
+                    delay(20)
+                }
+            }
+            val undo = row().findViewById<View>(R.id.widget_task_check)
+            assertTrue(undo.contentDescription.toString().startsWith("撤销完成"))
+            assertTrue(undo.performClick())
+            awaitCompleted(false)
+            assertNull(app.database.taskDao().dayState(other, today))
+            assertNull(shadowOf(app).nextStartedActivity)
+        }
+    }
+
     @Test fun emptyAndAttentionStatesHideTheListAndReportTheirStatus() = runBlocking<Unit> {
         val host = host()
-        val empty = async(K80NativeWidget.views(app, id, WidgetSnapshot(today), Bundle(), today), host)
+        val empty = async(K80NativeWidget.render(app, id, WidgetSnapshot(today), Bundle(), today).views, host)
         assertEquals(View.GONE, empty.list().visibility)
         assertTrue(empty.findViewById<TextView>(R.id.widget_k80_status).text.contains("暂无任务"))
-        val blocked = async(K80NativeWidget.views(app, id,
-            WidgetSnapshot(today, attention = WidgetAttention.RECOVERY_REQUIRED), Bundle(), today), host)
+        val blocked = async(K80NativeWidget.render(app, id,
+            WidgetSnapshot(today, attention = WidgetAttention.RECOVERY_REQUIRED), Bundle(), today).views, host)
         assertEquals(View.GONE, blocked.list().visibility)
         assertEquals(WidgetAttention.RECOVERY_REQUIRED.message,
             blocked.findViewById<TextView>(R.id.widget_k80_status).text.toString())

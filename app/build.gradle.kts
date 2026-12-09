@@ -16,7 +16,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
-        debug { versionNameSuffix = "-widget-k80-native" }
+        debug { versionNameSuffix = "-widget-round3" }
         release {
             isDebuggable = false
             isMinifyEnabled = false

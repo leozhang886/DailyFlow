@@ -56,7 +56,7 @@ object WidgetUpdates {
         val ids = placedIds(context)
         refreshWidgetInstances(ids) { id ->
             update(id)
-            WidgetTaskCollection.invalidate(context, glanceId = id)
+            if (!usesK80NativeWidget()) WidgetTaskCollection.invalidate(context, glanceId = id)
         }
         if (ids.isNotEmpty()) scheduleBoundary(context)
     }
