@@ -54,7 +54,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val repository = (application as DailyFlowApplication).repository
-        model = ViewModelProvider(this, DailyViewModel.Factory(repository, app.taskOrder))[DailyViewModel::class.java]
+        model = ViewModelProvider(this, DailyViewModel.Factory(repository, app.taskOrder, app.weekBrowse))[DailyViewModel::class.java]
         planner=ViewModelProvider(this,PlanningViewModel.Factory(repository))[PlanningViewModel::class.java]
         if (savedInstanceState == null || intent.action == ReminderIntents.OPEN) handleWidgetIntent(intent)
         setContent {

@@ -15,6 +15,7 @@ import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 
@@ -22,8 +23,13 @@ class RoomTaskRepository internal constructor(
     private val database: DailyFlowDatabase,
     private val clock: Clock,
     private val allowCalendarRuleWrites: Boolean,
+    private val weekDateEvents: Flow<Unit>,
     private val calendarFixture: ((LocalDate) -> CalendarClassification)? = null,
 ) : TaskRepository {
+    internal constructor(database: DailyFlowDatabase, clock: Clock, allowCalendarRuleWrites: Boolean,
+        calendarFixture: ((LocalDate) -> CalendarClassification)? = null,
+    ) : this(database, clock, allowCalendarRuleWrites, flowOf(Unit), calendarFixture)
+
     constructor(database: DailyFlowDatabase, clock: Clock = ReminderDeviceClock()) : this(database, clock, false)
 
     override val calendarRuleEditingEnabled get() = allowCalendarRuleWrites
@@ -74,11 +80,11 @@ class RoomTaskRepository internal constructor(
 
     override fun observeWeek(monday: LocalDate): Flow<List<WeekDaySummary>> = combine(
         dao.observePlanningSignal(), dao.observeCalendarSignal(), dao.observePersonalDateSignal(monday),
-    ) { _, _, _ -> Unit }.map {
+        weekLocalDates(clock, weekDateEvents),
+    ) { _, _, _, today -> today }.map { today ->
         // Room invalidates these signals even when the resulting counts stay unchanged.
-        database.withTransaction {
+        today to database.withTransaction {
             val dates = (0L..6L).map(monday::plusDays)
-            val today = LocalDate.now(clock)
             val weeklyCalendars = calendars.decisionCalendars(
                 dates.map { it.year }.toSet(),
                 database.calendarUserDao().days(monday, dates.last()),
@@ -91,6 +97,8 @@ class RoomTaskRepository internal constructor(
             }
         }
     }.distinctUntilChanged()
+        // Emit at midnight even if the totals match, so the view also moves its today marker.
+        .map { (_, days) -> days }
 
     override fun observePlannedDay(date: LocalDate): Flow<List<TaskOccurrence>> {
         return dayCandidates(date).map { candidates ->

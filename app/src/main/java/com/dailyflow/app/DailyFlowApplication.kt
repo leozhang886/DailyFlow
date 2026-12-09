@@ -5,6 +5,8 @@ import com.dailyflow.app.reminders.*
 import com.dailyflow.app.data.DailyFlowDatabase
 import com.dailyflow.app.data.RoomTaskRepository
 import com.dailyflow.app.data.UpdatingTaskRepository
+import com.dailyflow.app.data.WeekBrowsePreference
+import com.dailyflow.app.data.weekClockChanges
 import com.dailyflow.app.widget.WidgetUpdates
 import com.dailyflow.app.domain.TaskRepository
 import com.dailyflow.app.backup.BackupManager
@@ -28,7 +30,7 @@ class DailyFlowApplication : Application() {
         val calendarRuleWrites = com.dailyflow.app.backup.BackupFormat.supportsCalendarRuleWrites(
             com.dailyflow.app.data.SchemaContracts.currentVersion,
         ) && com.dailyflow.app.widget.WidgetActions.DECISION_PROTOCOL >= 3
-        val tasks = RoomTaskRepository(database, ReminderDeviceClock(), calendarRuleWrites)
+        val tasks = RoomTaskRepository(database, ReminderDeviceClock(), calendarRuleWrites, weekClockChanges(this))
         UpdatingTaskRepository(ReminderAwareRepository(tasks, runtime.engine) {
             check(!ActiveDatabase.rescuePending(this) && !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(this))
             check(database.reminderDao().alarm()?.state !in com.dailyflow.app.widget.widgetBlockedAlarmStates) {
@@ -43,5 +45,6 @@ class DailyFlowApplication : Application() {
             afterCommit = { com.dailyflow.app.calendar.CalendarSync.request(this) }, reminderCoordinator = reminders.engine)
     }
     val taskOrder by lazy { com.dailyflow.app.data.TaskOrderPreference(this) { WidgetUpdates.request(this) } }
+    val weekBrowse by lazy { WeekBrowsePreference(this) }
     val widgetStates by lazy { com.dailyflow.app.widget.WidgetStateStore(this) }
 }

@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.dailyflow.app.domain.*
+import com.dailyflow.app.data.WeekBrowsePreference
 import com.dailyflow.app.backup.BackupDiskSpace
 import com.dailyflow.app.reminders.ReminderDeviceClock
 import com.dailyflow.app.reminders.reminderTime
@@ -15,6 +16,7 @@ import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
 data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null,
@@ -26,10 +28,16 @@ data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emp
 @OptIn(ExperimentalCoroutinesApi::class)
 class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle(),
     private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+    private val weekBrowse: WeekBrowsePreference? = null,
 ) : ViewModel() {
     val calendarRuleEditingEnabled get() = repository.calendarRuleEditingEnabled
     private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
-    private val weekAnchor = saved.getStateFlow<String?>("weekAnchor", null)
+    private var storedWeek = weekBrowse?.read()
+    private val weekAnchor = saved.getStateFlow<String?>("weekAnchor", storedWeek?.toString())
+    private val weekWrites = Channel<LocalDate>(Channel.CONFLATED)
+    private var requestedWeek: LocalDate? = null
+    private val mutableWeekSaveFailed = MutableStateFlow(false)
+    val weekSaveFailed = mutableWeekSaveFailed.asStateFlow()
     val weekVisible = saved.getStateFlow("weekVisible", false)
     private val weekRefresh = MutableStateFlow(0)
     val weekState: StateFlow<WeekUiState> = combine(weekAnchor, weekVisible, weekRefresh) { anchor, visible, _ ->
@@ -75,6 +83,19 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
 
     init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
     init {
+        if (weekBrowse != null) {
+            viewModelScope.launch {
+                for (monday in weekWrites) {
+                    val stored = storedWeek == monday || weekBrowse.save(monday)
+                    if (stored) storedWeek = monday
+                    if (requestedWeek == monday) {
+                        requestedWeek = null
+                        saved["weekAnchor"] = monday.toString()
+                        mutableWeekSaveFailed.value = !stored
+                    }
+                }
+            }
+        }
         if (taskOrder != null) {
             if (taskOrder.sort.value == null && saved.get<String>("listSort") != null) taskOrder.set(options.value.sort)
             viewModelScope.launch {
@@ -87,15 +108,21 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date; saved["selectedDate"]=date.toString() }
     fun openWeek() {
         if (interaction.value.page != TaskPage.LIST || interaction.value.busy) return
-        if (weekAnchor.value == null) setWeek(selected.value)
+        if (requestedWeek == null) {
+            setWeek(weekAnchor.value?.let(LocalDate::parse) ?: LocalDate.now(clock))
+        }
         saved["weekVisible"] = true
     }
     fun closeWeek() { saved["weekVisible"] = false }
     fun previousWeek() = shiftWeek(-1)
     fun nextWeek() = shiftWeek(1)
     fun currentWeek() {
-        setWeek(LocalDate.now(clock))
-        retryWeek()
+        val monday = mondayOf(LocalDate.now(clock))
+        if (requestedWeek == null && weekAnchor.value == monday.toString()) retryWeek()
+        setWeek(monday)
+    }
+    fun retryWeekSave() {
+        weekAnchor.value?.let(LocalDate::parse)?.let(::setWeek)
     }
     fun retryWeek() { weekRefresh.value++ }
     fun openWeekDay(date: LocalDate) {
@@ -105,11 +132,20 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
         closeWeek()
     }
     private fun shiftWeek(weeks: Long) {
-        val monday = weekAnchor.value?.let(LocalDate::parse) ?: return
+        val monday = requestedWeek ?: weekAnchor.value?.let(LocalDate::parse) ?: return
         val target = monday.plusWeeks(weeks)
         if (target in mondayOf(weekDateRange.start)..mondayOf(weekDateRange.endInclusive)) setWeek(target)
     }
-    private fun setWeek(date: LocalDate) { saved["weekAnchor"] = mondayOf(date).toString() }
+    private fun setWeek(date: LocalDate) {
+        val monday = mondayOf(date)
+        if (weekBrowse == null) {
+            saved["weekAnchor"] = monday.toString()
+        } else if (requestedWeek != monday && (requestedWeek != null ||
+                weekAnchor.value != monday.toString() || storedWeek != monday)) {
+            requestedWeek = monday
+            weekWrites.trySend(monday)
+        }
+    }
 
     fun today() = selectDate(LocalDate.now(clock))
     fun previousDay() = selectDate(selected.value.minusDays(1))
@@ -350,16 +386,17 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     }
     class Factory(private val repository: TaskRepository,
         private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+        private val weekBrowse: WeekBrowsePreference? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>,extras: CreationExtras): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() },taskOrder=taskOrder) as T
+            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() },taskOrder=taskOrder,weekBrowse=weekBrowse) as T
         }
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository,taskOrder=taskOrder) as T
+            return DailyViewModel(repository,taskOrder=taskOrder,weekBrowse=weekBrowse) as T
         }
     }
 }

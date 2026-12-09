@@ -56,6 +56,7 @@ private val weekDayFormat = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.
 @Composable
 internal fun WeekScreen(model: DailyViewModel) {
     val week by model.weekState.collectAsStateWithLifecycle()
+    val saveFailed by model.weekSaveFailed.collectAsStateWithLifecycle()
     BackHandler { model.closeWeek() }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -98,6 +99,11 @@ internal fun WeekScreen(model: DailyViewModel) {
                         }
                         Text("统计全部任务。待确认事项单独计数。", style = MaterialTheme.typography.bodySmall)
                     }
+                }
+                if (saveFailed) item("weekSaveError") {
+                    NoticeCard("本周浏览位置未保存", error = true, action = {
+                        TextButton(onClick = model::retryWeekSave) { Text("重试保存") }
+                    })
                 }
                 when {
                     week.readFailed -> item("weekError") {
