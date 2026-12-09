@@ -6,6 +6,8 @@ import kotlinx.coroutines.*
 import com.dailyflow.app.reminders.ReminderIntents
 import android.content.Intent
 import com.dailyflow.app.widget.WidgetNavigation
+import com.dailyflow.app.widget.WidgetUpdates
+import com.dailyflow.app.widget.usesK80NativeWidget
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -87,6 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (recoveryMode || ActiveDatabase.rescuePending(this) || (application as DailyFlowApplication).databaseIssue.value!=null) return
+        if (usesK80NativeWidget()) runCatching { WidgetUpdates.request(this) }
         reminderRefresh = lifecycleScope.launch { runCatching {
             val app=application as DailyFlowApplication
             app.reminders.refresh()

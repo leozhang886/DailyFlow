@@ -28,20 +28,29 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal object K80NativeWidget {
     const val REFRESH = "com.dailyflow.app.WIDGET_K80_REFRESH"
     private val publication = Mutex()
-    private val pageScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pages = mutableMapOf<Int, K80ListPage>()
 
-    fun requestPage(context: Context, request: K80ListRequest, pending: BroadcastReceiver.PendingResult?) {
+    fun requestPage(context: Context, request: K80ListRequest, pending: BroadcastReceiver.PendingResult?) =
+        requestPublication(context, request.widgetId, request, pending)
+
+    fun requestRefresh(context: Context, id: Int, pending: BroadcastReceiver.PendingResult?) =
+        requestPublication(context, id, null, pending)
+
+    private fun requestPublication(
+        context: Context, id: Int, page: K80ListRequest?, pending: BroadcastReceiver.PendingResult?,
+    ) {
         val app = context.applicationContext
-        pageScope.launch {
+        updateScope.launch {
             try {
-                withTimeout(8_000) { update(app, request.widgetId, request) }
+                withTimeout(8_000) { update(app, id, page) }
             } catch (_: TimeoutCancellationException) {
+                K80RefreshTrace.record(app, "直接更新超时，转后台", id)
                 WidgetUpdates.request(app)
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: RuntimeException) {
-                android.util.Log.w("DailyFlowWidget", "List page refresh failed")
+            } catch (error: RuntimeException) {
+                K80RefreshTrace.record(app, "直接更新失败，转后台", id, K80RefreshTrace.errorTypes(error))
                 WidgetUpdates.request(app)
             } finally {
                 pending?.finish()
@@ -79,7 +88,7 @@ internal object K80NativeWidget {
         if (Build.VERSION.SDK_INT >= 31 && usesK80NativeWidget()) {
             val range = page?.let { "${it.start + 1}–${it.end}/${it.total}" } ?: "整批"
             K80RefreshTrace.record(app, "发送给系统", id,
-                "$range，${K80LargeCollection.parcelBytes(result.views)} 字节")
+                "$range，${K80LargeCollection.parcelBytes(result.views)} 字节，布局 ${result.views.layoutId}")
         }
         manager.updateAppWidget(id, result.views)
         K80RefreshTrace.record(app, "系统更新调用已返回", id)
@@ -104,7 +113,13 @@ internal object K80NativeWidget {
         val tightHeight = scale >= 2.5f && options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 280) < 260
         val showMetadata = !narrow && scale < 1.6f &&
             options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 280) >= 360
-        val result = RemoteViews(context.packageName, R.layout.widget_k80_native)
+        // Give the host a fresh hierarchy on upgrade and empty-to-populated transitions.
+        val layout = when {
+            !usesK80NativeWidget() -> R.layout.widget_k80_native
+            hasTasks -> R.layout.widget_k80_recovery_tasks
+            else -> R.layout.widget_k80_recovery_status
+        }
+        val result = RemoteViews(context.packageName, layout)
         val date = frame.date
         val weekday = "周" + listOf("一", "二", "三", "四", "五", "六", "日")[date.dayOfWeek.value - 1]
         val dateText = when {

@@ -316,7 +316,7 @@ class DailyTaskWidgetReceiver : GlanceAppWidgetReceiver() {
                 val id = intent.getIntExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 0)
                 val accepted = id > 0 && WidgetClickIntents.belongsToProvider(context, id)
                 K80RefreshTrace.record(context, if (accepted) "桌面刷新已接收" else "桌面刷新已拒绝", id)
-                if (accepted) WidgetUpdates.request(context)
+                if (accepted) K80NativeWidget.requestRefresh(context, id, goAsync())
             }
             return
         }

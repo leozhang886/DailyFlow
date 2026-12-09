@@ -24,9 +24,9 @@ object WidgetUpdates {
     fun request(context: Context) {
         (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         if (!hasWidgets(context)) return
-        // The native renderer reads a snapshot per publication, so preserve a newer request
-        // that arrives while a publication is already running.
-        val policy = if (usesK80NativeWidget()) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
+        // The native renderer rereads committed data under its publication lock.
+        // The latest request can run without waiting on an earlier request's backoff.
+        val policy = if (usesK80NativeWidget()) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
         WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, policy,
             OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build())
         K80RefreshTrace.record(context, "已请求后台刷新")
@@ -77,43 +77,63 @@ object WidgetUpdates {
     }
 }
 class WidgetRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = try {
-        K80RefreshTrace.record(applicationContext, "后台刷新开始", detail = "尝试 ${runAttemptCount + 1}")
+    override suspend fun doWork(): Result {
         val app = applicationContext as com.dailyflow.app.DailyFlowApplication
-        check(!com.dailyflow.app.backup.ActiveDatabase.rescuePending(app) && !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(app))
-        // Force the preserving helper's actual read preflight before acknowledging any restore.
-        app.database.reminderDao().alarm()
-        WidgetUpdates.refreshAll(applicationContext)
-        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->
-            require(token.matches(Regex("[0-9a-f]{32}\\.[0-9a-f]{64}")))
-            app.reminders.engine.reconcile {
-                val marker = app.database.reminderDao().alarm()
-                if(marker?.state == "RESTORE_PENDING" && marker.token == token) {
-                    check(app.reminders.restoreSync.journalVerified(marker))
-                    com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(app.filesDir,"backup-sync"),token,true)
-                    true
-                } else false // An obsolete widget worker is never permission to retry a newer error.
+        val restoreToken = inputData.getString(WidgetUpdates.RESTORE_TOKEN)
+        var restoreAcknowledged = false
+        return try {
+            K80RefreshTrace.record(app, "后台刷新开始", detail = "尝试 ${runAttemptCount + 1}")
+            check(!com.dailyflow.app.backup.ActiveDatabase.rescuePending(app) &&
+                !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(app))
+            // Force the preserving helper's actual read preflight before acknowledging any restore.
+            app.database.reminderDao().alarm()
+            WidgetUpdates.refreshAll(app)
+            if (restoreToken != null) {
+                require(restoreToken.matches(Regex("[0-9a-f]{32}\\.[0-9a-f]{64}")))
+                app.reminders.engine.reconcile {
+                    val marker = app.database.reminderDao().alarm()
+                    if (marker?.state == "RESTORE_PENDING" && marker.token == restoreToken) {
+                        check(app.reminders.restoreSync.journalVerified(marker))
+                        com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(
+                            java.io.File(app.filesDir, "backup-sync"), restoreToken, true,
+                        )
+                        restoreAcknowledged = true
+                        true
+                    } else false
+                }
+                // The initial native frame can show RESTORE_PENDING. Publish the
+                // reconciled state from Room after leaving the coordinator.
+                if (restoreAcknowledged && usesK80NativeWidget()) WidgetUpdates.refreshAll(app)
             }
+            Result.success()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            K80RefreshTrace.record(app, "后台刷新失败", detail = K80RefreshTrace.errorTypes(error))
+            if (!restoreAcknowledged && restoreToken != null) runCatching {
+                app.reminders.engine.exclusive {
+                    val current = app.database.reminderDao().alarm()
+                    if (current?.state == "RESTORE_PENDING" && current.token == restoreToken) {
+                        com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(
+                            java.io.File(app.filesDir, "backup-sync"), restoreToken, false,
+                        )
+                        app.database.reminderDao().saveAlarm(current.copy(detail = "桌面刷新失败，等待重试"))
+                    }
+                }
+            }
+            if (runAttemptCount < 3) Result.retry() else Result.failure()
         }
-        Result.success()
-    } catch (e: CancellationException) { throw e }
-    catch (error: Exception) {
-        K80RefreshTrace.record(applicationContext, "后台刷新失败", detail = K80RefreshTrace.errorTypes(error))
-        inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->runCatching{
-            val app=applicationContext as com.dailyflow.app.DailyFlowApplication
-            app.reminders.engine.exclusive {val current=app.database.reminderDao().alarm();if(current?.state=="RESTORE_PENDING"&&current.token==token){
-                com.dailyflow.app.backup.RestoreSynchronizer.acknowledgeWidgets(java.io.File(app.filesDir,"backup-sync"),token,false)
-                app.database.reminderDao().saveAlarm(current.copy(detail="桌面刷新失败，等待重试"))
-            }}
-        }}
-        if (runAttemptCount < 3) Result.retry() else Result.failure()
     }
 }
 class WidgetClockReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in setOf(Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIME_CHANGED,
                 Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED, WidgetUpdates.MIDNIGHT)) return
-        if (!WidgetUpdates.hasWidgets(context)) return
+        val hasWidgets = WidgetUpdates.hasWidgets(context)
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            K80RefreshTrace.record(context, "APK 更新广播", detail = if (hasWidgets) "已有正式组件" else "尚未找到实例")
+        }
+        if (!hasWidgets) return
         // Only enqueue work during the broadcast window; Room/Glance rendering belongs to the worker.
         try { WidgetUpdates.schedule(context) }
         catch (_: Exception) { android.util.Log.w("DailyFlowWidget", "Clock refresh deferred") }

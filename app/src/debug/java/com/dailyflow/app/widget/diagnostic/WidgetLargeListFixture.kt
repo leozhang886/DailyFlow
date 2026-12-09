@@ -7,6 +7,7 @@ import com.dailyflow.app.backup.ActiveDatabase
 import com.dailyflow.app.backup.DatabaseOpenSafety
 import com.dailyflow.app.data.TaskEntity
 import com.dailyflow.app.domain.Priority
+import com.dailyflow.app.widget.K80RefreshTrace
 import com.dailyflow.app.widget.WidgetUpdates
 import com.dailyflow.app.widget.widgetBlockedAlarmStates
 import java.io.File
@@ -45,6 +46,7 @@ internal class WidgetLargeListFixture(private val app: DailyFlowApplication) {
                     sortOrder = Math.addExact(base, index.toLong()), createdAt = batch.createdAt, updatedAt = batch.createdAt))
             }
         }
+        K80RefreshTrace.record(app, "合成导入已提交", detail = "条数 $COUNT")
         WidgetUpdates.request(app)
         COUNT
     }
