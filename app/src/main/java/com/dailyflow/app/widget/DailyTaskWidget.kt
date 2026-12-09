@@ -312,9 +312,11 @@ class DailyTaskWidgetReceiver : GlanceAppWidgetReceiver() {
             return
         }
         if (intent.action == K80NativeWidget.REFRESH) {
-            val id = intent.getIntExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 0)
-            if (usesK80NativeWidget() && id > 0 && WidgetClickIntents.belongsToProvider(context, id)) {
-                WidgetUpdates.request(context)
+            if (usesK80NativeWidget()) {
+                val id = intent.getIntExtra(android.appwidget.AppWidgetManager.EXTRA_APPWIDGET_ID, 0)
+                val accepted = id > 0 && WidgetClickIntents.belongsToProvider(context, id)
+                K80RefreshTrace.record(context, if (accepted) "桌面刷新已接收" else "桌面刷新已拒绝", id)
+                if (accepted) WidgetUpdates.request(context)
             }
             return
         }

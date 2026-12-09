@@ -135,6 +135,45 @@ class K80LargeCollectionTest : Round3PressureAudit() {
         println("ROUND3_LONG_SINGLE sdk=${Build.VERSION.SDK_INT} count=1 parcel_bytes=${K80LargeCollection.parcelBytes(oneLong.views)}")
     }
 
+    @Test fun k80BoundedTransportKeeps500RowsReachableWithTheCorrectTotal() {
+        val host = host()
+        val tasks = rows(500)
+        val frame = WidgetSnapshot(day, tasks)
+        val small = K80NativeWidget.render(app, widgetId, WidgetSnapshot(day, tasks.take(12)), options, day,
+            constrainLargeUpdates = true)
+        assertNull(small.page)
+        assertEquals(12, unpack(small.views, host).list().adapter.count)
+
+        var offset = 0
+        var peak = 0
+        val titles = mutableListOf<String>()
+        do {
+            val publication = K80NativeWidget.render(app, widgetId, frame, options, day, offset,
+                resetScroll = offset != 0, constrainLargeUpdates = true)
+            val page = requireNotNull(publication.page)
+            assertFalse(publication.refreshService)
+            assertEquals(500, page.total)
+            assertEquals(offset, page.start)
+            assertTrue(page.end - page.start in 1..128)
+            val bytes = K80LargeCollection.parcelBytes(publication.views)
+            assertTrue(bytes <= K80LargeCollection.K80_UPDATE_BUDGET)
+            peak = maxOf(peak, bytes)
+            val root = unpack(publication.views, host)
+            assertTrue(root.findViewById<TextView>(R.id.widget_k80_summary).text.endsWith(" / 500"))
+            assertEquals(View.VISIBLE, root.findViewById<View>(R.id.widget_k80_pager).visibility)
+            val list = root.list()
+            assertEquals(page.end - page.start, list.adapter.count)
+            titles.addAll((0 until list.adapter.count).map { list.title(it) })
+            if (page.next == null) {
+                repeat(list.adapter.count + 24) { list.scrollListBy(48) }
+                assertEquals(list.adapter.count - 1, list.lastVisiblePosition)
+            }
+            offset = page.end
+        } while (offset < tasks.size)
+        assertEquals(tasks.map { it.title }, titles)
+        println("K80_DEVICE_BUDGET sdk=${Build.VERSION.SDK_INT} rows=${titles.size} peak_bytes=$peak")
+    }
+
     @Test fun exactAndOneByteOverBudgetAndLongRowsKeepEveryTaskInOrder() {
         val host = host()
         val frame = WidgetSnapshot(day, rows(500, true))

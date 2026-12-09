@@ -53,9 +53,13 @@ internal object K80NativeWidget {
         if (!WidgetClickIntents.belongsToProvider(context, id) || id <= 0) return@withLock
         val app = context.applicationContext as DailyFlowApplication
         val today = LocalDate.now()
+        K80RefreshTrace.record(app, "读取任务开始", id)
         val frame = checkNotNull(withTimeoutOrNull(4_000) {
             app.widgetStates.observeDate(today).first { !it.loading }
         }) { "Native widget snapshot timed out" }
+        K80RefreshTrace.record(app, "任务读取完成", id,
+            "日期 $today，任务 ${frame.tasks.size}，已完成 ${frame.completedCount}，" +
+                "待确认 ${frame.pendingCalendarCount}，错误 ${frame.error}，阻断 ${frame.attention?.name ?: "无"}")
         val manager = AppWidgetManager.getInstance(context)
         if (pages.isNotEmpty()) {
             val provider = android.content.ComponentName(context, DailyTaskWidgetReceiver::class.java)
@@ -71,8 +75,15 @@ internal object K80NativeWidget {
         }
         val result = render(context, id, frame, manager.getAppWidgetOptions(id), today, position,
             resetScroll = request != null)
+        val page = result.page
+        if (Build.VERSION.SDK_INT >= 31 && usesK80NativeWidget()) {
+            val range = page?.let { "${it.start + 1}–${it.end}/${it.total}" } ?: "整批"
+            K80RefreshTrace.record(app, "发送给系统", id,
+                "$range，${K80LargeCollection.parcelBytes(result.views)} 字节")
+        }
         manager.updateAppWidget(id, result.views)
-        if (result.page == null) pages.remove(id) else pages[id] = result.page
+        K80RefreshTrace.record(app, "系统更新调用已返回", id)
+        if (page == null) pages.remove(id) else pages[id] = page
         if (result.refreshService) WidgetTaskCollection.invalidate(context, id)
     }
 
@@ -83,6 +94,7 @@ internal object K80NativeWidget {
     internal fun render(
         context: Context, id: Int, frame: WidgetSnapshot, options: Bundle, today: LocalDate,
         position: Int = 0, resetScroll: Boolean = false,
+        constrainLargeUpdates: Boolean = usesK80NativeWidget(),
     ): Publication {
         val healthy = !frame.loading && !frame.error && frame.attention == null
         val hasTasks = healthy && frame.tasks.isNotEmpty()
@@ -162,6 +174,13 @@ internal object K80NativeWidget {
         if (WidgetTaskCollection.tryNativeInline(result, context, id, showMetadata, frame.tasks)) {
             return Publication(result)
         }
-        return K80LargeCollection.render(result, context, id, showMetadata, frame, position, resetScroll)
+        // The regular collection is unchanged. Overflow on this Launcher is
+        // sent in bounded pages so several hundred rows do not share an update.
+        return if (constrainLargeUpdates) {
+            K80LargeCollection.render(result, context, id, showMetadata, frame, position, resetScroll,
+                budget = K80LargeCollection.K80_UPDATE_BUDGET, maxWholeRows = 128)
+        } else {
+            K80LargeCollection.render(result, context, id, showMetadata, frame, position, resetScroll)
+        }
     }
 }

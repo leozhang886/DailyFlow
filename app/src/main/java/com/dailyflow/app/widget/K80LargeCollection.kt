@@ -58,6 +58,7 @@ internal data class K80ListPage(
 internal object K80LargeCollection {
     // Limit the entire update, with headroom for the shared Binder transaction buffer.
     const val UPDATE_BUDGET = 640 * 1024
+    const val K80_UPDATE_BUDGET = 320 * 1024
     private const val MAX_WHOLE_TRIAL_ROWS = 768
     private const val PAGE_ROWS = 128
 
@@ -70,6 +71,7 @@ internal object K80LargeCollection {
         position: Int,
         resetScroll: Boolean,
         budget: Int = UPDATE_BUDGET,
+        maxWholeRows: Int = MAX_WHOLE_TRIAL_ROWS,
     ): K80NativeWidget.Publication {
         val tasks = frame.tasks
         fun content(start: Int, end: Int, page: K80ListPage?) = RemoteViews(base).apply {
@@ -78,7 +80,7 @@ internal object K80LargeCollection {
             if (resetScroll) setScrollPosition(R.id.widget_task_list, 0)
         }
 
-        if (tasks.size <= MAX_WHOLE_TRIAL_ROWS) {
+        if (tasks.size <= maxWholeRows) {
             val full = content(0, tasks.size, null)
             if (parcelBytes(full) <= budget) return K80NativeWidget.Publication(full)
         }

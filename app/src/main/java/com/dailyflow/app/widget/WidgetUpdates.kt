@@ -29,6 +29,7 @@ object WidgetUpdates {
         val policy = if (usesK80NativeWidget()) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
         WorkManager.getInstance(context).enqueueUniqueWork(REFRESH_WORK, policy,
             OneTimeWorkRequestBuilder<WidgetRefreshWorker>().build())
+        K80RefreshTrace.record(context, "已请求后台刷新")
     }
     fun schedule(context: Context) {
         if (!hasWidgets(context)) return
@@ -54,6 +55,7 @@ object WidgetUpdates {
         (context.applicationContext as? com.dailyflow.app.DailyFlowApplication)?.widgetStates?.invalidate()
         // Resolve bound receiver IDs directly; do not depend on Glance's provider-name cache.
         val ids = placedIds(context)
+        K80RefreshTrace.record(context, "已找到正式组件", detail = "数量 ${ids.size}")
         refreshWidgetInstances(ids) { id ->
             update(id)
             if (!usesK80NativeWidget()) WidgetTaskCollection.invalidate(context, glanceId = id)
@@ -76,6 +78,7 @@ object WidgetUpdates {
 }
 class WidgetRefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
+        K80RefreshTrace.record(applicationContext, "后台刷新开始", detail = "尝试 ${runAttemptCount + 1}")
         val app = applicationContext as com.dailyflow.app.DailyFlowApplication
         check(!com.dailyflow.app.backup.ActiveDatabase.rescuePending(app) && !com.dailyflow.app.backup.DatabaseOpenSafety.currentBlocked(app))
         // Force the preserving helper's actual read preflight before acknowledging any restore.
@@ -94,7 +97,8 @@ class WidgetRefreshWorker(context: Context, params: WorkerParameters) : Coroutin
         }
         Result.success()
     } catch (e: CancellationException) { throw e }
-    catch (_: Exception) {
+    catch (error: Exception) {
+        K80RefreshTrace.record(applicationContext, "后台刷新失败", detail = K80RefreshTrace.errorTypes(error))
         inputData.getString(WidgetUpdates.RESTORE_TOKEN)?.let{token->runCatching{
             val app=applicationContext as com.dailyflow.app.DailyFlowApplication
             app.reminders.engine.exclusive {val current=app.database.reminderDao().alarm();if(current?.state=="RESTORE_PENDING"&&current.token==token){

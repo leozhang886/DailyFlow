@@ -42,6 +42,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import com.dailyflow.app.widget.K80RefreshTrace
+import com.dailyflow.app.widget.WidgetUpdates
 
 class WidgetDiagnosticActivity : ComponentActivity() {
     private var revision by mutableIntStateOf(0)
@@ -106,6 +109,25 @@ class WidgetDiagnosticActivity : ComponentActivity() {
                             }
                         }, modifier = Modifier.fillMaxWidth()) { Text("刷新诊断 Widget") }
                         if (usesK80NativeWidget()) {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        K80RefreshTrace.record(this@WidgetDiagnosticActivity, "App 内直接刷新开始")
+                                        val result = try {
+                                            withTimeoutOrNull(8_000) {
+                                                WidgetUpdates.refreshAll(this@WidgetDiagnosticActivity)
+                                                "App 内直接刷新结束"
+                                            } ?: "App 内直接刷新超时"
+                                        } catch (error: CancellationException) {
+                                            throw error
+                                        } catch (error: Exception) {
+                                            "App 内直接刷新失败 · ${K80RefreshTrace.errorTypes(error)}"
+                                        }
+                                        K80RefreshTrace.record(this@WidgetDiagnosticActivity, result)
+                                    }
+                                    revision++
+                                }
+                            }, modifier = Modifier.fillMaxWidth()) { Text("直接刷新正式 Widget") }
                             OutlinedButton(onClick = { confirmSeed = true }, enabled = !fixtureBusy,
                                 modifier = Modifier.fillMaxWidth()) { Text("生成 500 条 Widget 测试任务") }
                             OutlinedButton(onClick = { runFixture(false) }, enabled = !fixtureBusy,
@@ -139,6 +161,11 @@ class WidgetDiagnosticActivity : ComponentActivity() {
             appendLine("请附上实际观察 A 静态 / B 固定集合 / C 真实任务。")
             appendLine("以下只记录 App 侧提交和服务返回，屏幕绘制需要实际观察。")
             appendLine()
+            if (usesK80NativeWidget()) {
+                appendLine("正式 Widget 刷新记录")
+                appendLine(K80RefreshTrace.report(this@WidgetDiagnosticActivity).ifBlank { "尚无刷新记录" })
+                appendLine()
+            }
             append(WidgetDiagnosticJournal.from(this@WidgetDiagnosticActivity).report(ids))
         }
     }
