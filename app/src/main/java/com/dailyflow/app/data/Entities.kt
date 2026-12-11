@@ -25,6 +25,7 @@ data class TaskEntity(
     val scheduledMinute: Int? = null,
     @ColumnInfo(defaultValue = "0") val priority: Priority = Priority.NORMAL,
     @ColumnInfo(defaultValue = "0") val stateRevision: Long = 0,
+    val stoppedFrom: LocalDate? = null,
 )
 
 @Entity(tableName = "recurrence_rules", foreignKeys = [ForeignKey(
@@ -36,12 +37,17 @@ data class RecurrenceRuleEntity(
     val interval: Int,
     val weekdayMask: Int,
     val untilDate: LocalDate?,
+    val monthDay: Int? = null, val monthOfYear: Int? = null,
+    @ColumnInfo(defaultValue = "'SKIP'") val missingDayPolicy: String = "SKIP", val calendarRegion: String? = null,
 ) {
     fun toDomain() = RecurrenceRule(frequency, interval,
-        DayOfWeek.entries.filter { weekdayMask and (1 shl (it.value - 1)) != 0 }.toSet(), untilDate)
+        DayOfWeek.entries.filter { weekdayMask and (1 shl (it.value - 1)) != 0 }.toSet(), untilDate).also {
+        require(!frequency.usesCalendar || calendarRegion == it.calendarRegion) { "日历规则地区无效" }
+    }
     companion object {
         fun from(taskId: String, rule: RecurrenceRule) = RecurrenceRuleEntity(taskId, rule.frequency,
-            rule.interval, rule.weekdays.fold(0) { mask, day -> mask or (1 shl (day.value - 1)) }, rule.untilDate)
+            rule.interval, rule.weekdays.fold(0) { mask, day -> mask or (1 shl (day.value - 1)) }, rule.untilDate,
+            calendarRegion = rule.calendarRegion)
     }
 }
 
@@ -63,6 +69,7 @@ data class TaskExceptionEntity(
     val scheduledMinuteOverride: Int? = null,
     @ColumnInfo(defaultValue = "0") val timeOverridden: Boolean = false,
     val priorityOverride: Priority? = null,
+    val occurrenceMode: String? = null,
 )
 
 class RoomConverters {
@@ -89,12 +96,19 @@ data class DailyTaskRow(
     val reminderMinute: Int? = null,
     val reminderOffset: Int? = null,
     val reminderDeliveryStatus: String? = null,
+    val completedTitle: String? = null, val completedNote: String? = null, val completedMinute: Int? = null,
+    val completedPriority: Int? = null, val completedAt: Long? = null, val historyContentOrigin: String? = null,
+    val exceptionDeleted: Boolean? = null,
+    val exceptionOccurrenceMode: String? = null,
 )
 
 @Entity(tableName = "recurrence_versions", primaryKeys = ["taskId", "effectiveFrom"], foreignKeys = [ForeignKey(
     entity = TaskEntity::class, parentColumns = ["id"], childColumns = ["taskId"], onDelete = ForeignKey.CASCADE
 )])
 data class RecurrenceVersionEntity(val taskId: String, val effectiveFrom: LocalDate, val frequency: Frequency,
-    val interval: Int, val weekdayMask: Int, val untilDate: LocalDate?) {
-    fun toDomain() = RecurrenceRuleEntity(taskId,frequency,interval,weekdayMask,untilDate).toDomain()
+    val interval: Int, val weekdayMask: Int, val untilDate: LocalDate?,
+    val monthDay: Int? = null, val monthOfYear: Int? = null,
+    @ColumnInfo(defaultValue = "'SKIP'") val missingDayPolicy: String = "SKIP", val calendarRegion: String? = null) {
+    fun toDomain() = RecurrenceRuleEntity(taskId, frequency, interval, weekdayMask, untilDate,
+        monthDay, monthOfYear, missingDayPolicy, calendarRegion).toDomain()
 }

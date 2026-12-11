@@ -1,6 +1,10 @@
 # DailyFlow 历史版本总索引
 
-五批历史归档已完成。共 54 个历史节点、54 个 Tag、54 个 Pre-release、338 件公开附件。main 的业务源码仍对应 0.6.0。历史 Pre-release 用于追溯。独立审计等级和正式稳定源码的适用范围以对应项目验收记录为准。
+## 当前验收记录
+
+[DailyFlow 1.1A 周视图 · v1.1A-audited](https://github.com/leozhang886/DailyFlow/releases/tag/v1.1A-audited) 对应历史节点 54 的同一源码提交和 Debug APK。GitHub 的正式验收页面是独立的历史 Pre-release。原 54 个历史节点均保留编号。main 对应 1.1A，Windows 主机第二轮独立审计 A。
+
+五批历史归档已完成。共 54 个历史节点、54 个 Tag、54 个 Pre-release、338 件公开附件。该统计记录历史节点归档完成时的数量，后续验收页面单列。历史 Pre-release 用于追溯。独立审计等级和正式稳定源码的适用范围以对应项目验收记录为准。
 
 | 节点 | 历史阶段 | 状态 | versionName / versionCode / Room | 独立审计 | Git 与源码 | APK | Release 与校验 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -57,7 +61,7 @@
 | 51 | Widget Round 3 audit-fix2 | 历史整改候选 · 开发 B | 1.0.0-widget-round3-audit-fix2 / 12 / v7 | 未记录独立等级 | [Git](https://github.com/leozhang886/DailyFlow/tree/e94becf878d9c5716f470715e158718ac723f848) · [源码包](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round3-audit-fix2/DailyFlow-51-1.0.0-widget-round3-audit-fix2-public-source.zip) | [DailyFlow-1.0.0-widget-round3-audit-fix2-archive-51-debug.apk](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round3-audit-fix2/DailyFlow-1.0.0-widget-round3-audit-fix2-archive-51-debug.apk) · [DailyFlow-1.0.0-widget-round3-audit-fix2-archive-51-workspace-variant-debug.apk](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round3-audit-fix2/DailyFlow-1.0.0-widget-round3-audit-fix2-archive-51-workspace-variant-debug.apk) | [archive/widget-round3-audit-fix2](https://github.com/leozhang886/DailyFlow/releases/tag/archive/widget-round3-audit-fix2) · [清单](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round3-audit-fix2/SHA256SUMS.txt) |
 | 52 | Widget Round 4 | Widget Round 4 正式归档 | 1.0.0-widget-round4-existing-instance / 12 / v7 | A | [Git](https://github.com/leozhang886/DailyFlow/tree/bd2211e4ad93cbb4832090c3c5597b5cd669d17d) · [源码包](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round4/DailyFlow-52-1.0.0-widget-round4-existing-instance-public-source.zip) | [DailyFlow-1.0.0-widget-round4-existing-instance-archive-52-debug.apk](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round4/DailyFlow-1.0.0-widget-round4-existing-instance-archive-52-debug.apk) | [archive/widget-round4](https://github.com/leozhang886/DailyFlow/releases/tag/archive/widget-round4) · [清单](https://github.com/leozhang886/DailyFlow/releases/download/archive/widget-round4/SHA256SUMS.txt) |
 | 53 | 1.1A 周视图 | 首次送审，独立审计暂缓 · 开发 A | 1.1.0-week-view-dev / 13 / v7 | B | [Git](https://github.com/leozhang886/DailyFlow/tree/9aa734ea04e7150a9f5504def5a9c0f82a143a9c) · [源码包](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-pending/DailyFlow-53-1.1.0-week-view-dev-public-source.zip) | [Debug APK](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-pending/DailyFlow-1.1.0-week-view-dev-archive-53-debug.apk) | [v1.1A-audit-pending](https://github.com/leozhang886/DailyFlow/releases/tag/v1.1A-audit-pending) · [清单](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-pending/SHA256SUMS.txt) |
-| 54 | 1.1A audit-fix1 | 整改候选，待第二轮独立审计 · 开发 A | 1.1.0-week-view-audit-fix1 / 14 / v7 | AUDIT_PENDING | [Git](https://github.com/leozhang886/DailyFlow/tree/a1939dff5239eb435d2faac1331b77c33ba7ae84) · [源码包](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/DailyFlow-54-1.1.0-week-view-audit-fix1-public-source.zip) | [Debug APK](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/DailyFlow-1.1.0-week-view-audit-fix1-archive-54-debug.apk) | [v1.1A-audit-fix1](https://github.com/leozhang886/DailyFlow/releases/tag/v1.1A-audit-fix1) · [清单](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/SHA256SUMS.txt) |
+| 54 | 1.1A audit-fix1 | 归档时开发 A、AUDIT_PENDING；后续完成第二轮审计 | 1.1.0-week-view-audit-fix1 / 14 / v7 | A（Windows 主机） | [Git](https://github.com/leozhang886/DailyFlow/tree/a1939dff5239eb435d2faac1331b77c33ba7ae84) · [源码包](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/DailyFlow-54-1.1.0-week-view-audit-fix1-public-source.zip) | [Debug APK](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/DailyFlow-1.1.0-week-view-audit-fix1-archive-54-debug.apk) | [v1.1A-audit-fix1](https://github.com/leozhang886/DailyFlow/releases/tag/v1.1A-audit-fix1) · [清单](https://github.com/leozhang886/DailyFlow/releases/download/v1.1A-audit-fix1/SHA256SUMS.txt) |
 
 ## 缺失材料与证据范围
 
@@ -75,4 +79,4 @@
 
 ### 1.1A
 
-节点 53 首轮独立审计 B，发现冷启动丢失浏览周和跨本地午夜统计未刷新。Tag 沿用预定的 v1.1A-audit-pending 命名，独立等级为 B。节点 54 开发侧 A，状态 AUDIT_PENDING，未获得可核验的第二轮独立审计结论。两份 APK 均为 Windows 主机构建的历史 Debug，实际手机覆盖安装及相关行为待验证。整改期间的中间构建留存本机。
+节点 53 首轮独立审计 B，发现冷启动丢失浏览周和跨本地午夜统计未刷新。Tag 沿用预定的 v1.1A-audit-pending 命名，独立等级为 B。节点 54 原始归档时为开发 A、AUDIT_PENDING。2026-12-11 的验收归档记录第二轮独立审计 A，范围为 Windows 主机。原候选标签、APK、源码与证据附件保持不变。两份 APK 均为 Windows 主机构建的历史 Debug，实际手机覆盖安装及相关行为待验证。整改期间的中间构建留存本机。

@@ -1,0 +1,10 @@
+// Audit invocation only: verified direct Google download, one pinned coordinate.
+gradle.settingsEvaluated { settings ->
+ def path = System.getProperty('dailyflow.auditRepo')
+ if (path == null || !new File(path).isDirectory()) throw new GradleException('Audit repository absent')
+ def repositories = settings.dependencyResolutionManagement.repositories
+ repositories.exclusiveContent {
+  forRepository { repositories.maven { name='IndependentVerifiedGoogle'; url=new File(path).toURI() } }
+  filter { includeVersion('androidx.lifecycle','lifecycle-livedata','2.8.7') }
+ }
+}

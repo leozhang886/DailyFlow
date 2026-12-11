@@ -6,7 +6,8 @@ import java.time.*
 enum class PlanningPage { MANAGE, RULE, EXCEPTIONS, HISTORY }
 data class RuleSettings(val effectiveFrom: LocalDate,val frequency: Frequency,val intervalText: String,val weekdays: Set<DayOfWeek>,val untilDate: LocalDate?) {
     fun validatedRule(): RecurrenceRule {
-        val interval=intervalText.toIntOrNull();require(interval!=null && interval in 1..365) { "间隔须为 1—365 的整数" }
+        val interval=if (frequency.usesCalendar) 1 else intervalText.toIntOrNull()
+        require(interval!=null && interval in 1..365) { "间隔须为 1—365 的整数" }
         require(untilDate==null || untilDate>=effectiveFrom) { "结束日不得早于生效日" }
         return RecurrenceRule(frequency,interval,if(frequency==Frequency.WEEKLY)weekdays else emptySet(),untilDate)
     }

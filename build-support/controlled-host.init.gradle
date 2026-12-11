@@ -1,0 +1,8 @@
+// Identical starting locale/time zone for all A/B invocations. Test-owned GMT offsets stay unchanged.
+allprojects {
+ tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+  systemProperty 'user.timezone', 'Asia/Hong_Kong'
+  systemProperty 'user.language', 'zh'
+  systemProperty 'user.country', 'CN'
+ }
+}

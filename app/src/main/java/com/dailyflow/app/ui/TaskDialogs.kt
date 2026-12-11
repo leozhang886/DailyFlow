@@ -23,7 +23,44 @@ fun ruleLabel(rule: RecurrenceRule?): String = when (rule?.frequency) {
     null -> "不重复"
     Frequency.DAILY -> if(rule.interval == 1) "每天" else "每 "+rule.interval+" 天"
     Frequency.WEEKLY -> (if(rule.interval == 1) "每周" else "每 "+rule.interval+" 周") + " · " + rule.weekdays.sortedBy { it.value }.joinToString("、") { weekdayLabel(it) }
+    Frequency.WORKDAY -> "工作日"
+    Frequency.REST_DAY -> "休息日"
+    Frequency.HOLIDAY_PERIOD -> "节假日假期"
 } + (rule?.untilDate?.let { " · 至 "+it } ?: "")
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun RepeatFrequencyPicker(
+    selected: Frequency?,
+    includeSingle: Boolean,
+    calendarEnabled: Boolean,
+    enabled: Boolean,
+    select: (Frequency?) -> Unit,
+) {
+    val choices = if (includeSingle) listOf(null) + Frequency.entries else Frequency.entries
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        choices.forEach { frequency ->
+            val label = when (frequency) {
+                null -> "不重复"
+                Frequency.DAILY -> "每天"
+                Frequency.WEEKLY -> "每周"
+                Frequency.WORKDAY -> "工作日"
+                Frequency.REST_DAY -> "休息日"
+                Frequency.HOLIDAY_PERIOD -> "节假日假期"
+            }
+            FilterChip(selected = selected == frequency, onClick = { select(frequency) },
+                enabled = enabled && (frequency?.usesCalendar != true || calendarEnabled), label = { Text(label) },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("repeat_" + (frequency?.name ?: "SINGLE")))
+        }
+    }
+    val explanation = if (!calendarEnabled) "日历重复规则将在数据保护升级后开放保存。" else when (selected) {
+        Frequency.WORKDAY -> "按年度日历执行，包含周末补班。"
+        Frequency.REST_DAY -> "双休日及官方安排的其他休息日执行。"
+        Frequency.HOLIDAY_PERIOD -> "按官方连续假期执行，包含区间内的双休日。"
+        else -> null
+    }
+    explanation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+}
 
 
 fun selectableCalendarDate(date:LocalDate,minDate:LocalDate?,maxDate:LocalDate?)=date.year in 1..9999&&(minDate==null||date>=minDate)&&(maxDate==null||date<=maxDate)
@@ -63,11 +100,11 @@ fun ScopeChoices(scope:EditScope,busy:Boolean,select:(EditScope)->Unit){
                 border=BorderStroke(1.dp,if(chosen)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)){
                 Row(Modifier.fillMaxWidth().heightIn(min=56.dp).selectable(chosen,enabled=!busy,role=Role.RadioButton,onClick={select(value)}).padding(horizontal=8.dp,vertical=8.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
                     RadioButton(selected=chosen,onClick=null,enabled=!busy)
-                    Text(if(entire)"整个系列（包含历史）" else "仅这一天",Modifier.weight(1f).padding(horizontal=8.dp),style=MaterialTheme.typography.bodyLarge)
+                    Text(if(entire)"整个系列" else "仅这一天",Modifier.weight(1f).padding(horizontal=8.dp),style=MaterialTheme.typography.bodyLarge)
                 }
             }
         }
-        Text(if(scope==EditScope.SINGLE)"只影响所选日期，其他日期保持独立。" else "整个系列操作包含过去与未来；已有的单日内容覆盖仍优先。",
+        Text(if(scope==EditScope.SINGLE)"只影响所选日期，其他日期保持独立。" else "系列内容修改保留完成时快照；停止系列只影响今后未完成的任务。",
             style=MaterialTheme.typography.bodySmall,color=if(scope==EditScope.SERIES)MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -79,7 +116,7 @@ fun ActionDialogs(ui:TaskInteractionState,model:DailyViewModel){
     ui.deletePrompt?.let{prompt->AlertDialog(onDismissRequest=model::dismissDelete,title={Text("确认删除任务？")},text={ScrollableDialogText{
         Text(prompt.task.title,style=MaterialTheme.typography.titleMedium);Text(prompt.task.date.toString())
         if(prompt.task.recurring)ScopeChoices(prompt.scope,ui.busy,model::selectDeleteScope)
-        Text(when{prompt.task.recurring&&prompt.scope==EditScope.SERIES->"整个系列及其历史完成记录将被删除，无法撤销。";prompt.task.recurring->"仅删除这一天，可在重复管理的单日例外中恢复任务；该日完成记录不会恢复。";else->"一次性任务及其完成记录将被删除，无法撤销。"},color=MaterialTheme.colorScheme.error)
+        Text(when{prompt.task.recurring&&prompt.scope==EditScope.SERIES->"将停止今后未完成的系列任务；历史和已完成记录保留。";prompt.task.recurring->"仅删除这一天，可在重复管理的单日例外中恢复任务；该日完成记录不会恢复。";else->"未完成的一次性任务将被删除；已完成记录将保留。"},color=MaterialTheme.colorScheme.error)
         ui.error?.let{NoticeCard(it,error=true)}
     }},confirmButton={TextButton(onClick=model::confirmDelete,enabled=!ui.busy,colors=ButtonDefaults.textButtonColors(contentColor=MaterialTheme.colorScheme.error),modifier=Modifier.testTag("confirmDelete")){Text(if(ui.busy)"删除中…" else "确认删除")}},dismissButton={TextButton(onClick=model::dismissDelete,enabled=!ui.busy){Text("取消")}})}
     if(ui.discardPrompt)AlertDialog(onDismissRequest=model::stayInEditor,title={Text("放弃未保存的修改？")},text={Text("这些修改尚未保存。")},confirmButton={TextButton(onClick=model::discardEditor,modifier=Modifier.testTag("discardDraft")){Text("放弃修改")}},dismissButton={TextButton(onClick=model::stayInEditor){Text("继续编辑")}})

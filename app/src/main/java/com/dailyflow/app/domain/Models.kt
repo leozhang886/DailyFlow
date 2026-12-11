@@ -22,7 +22,11 @@ fun validateContent(title: String, note: String) {
     require(note.length <= 4000) { "备注最多 4000 字" }
 }
 
-enum class Frequency { DAILY, WEEKLY }
+enum class Frequency {
+    DAILY, WEEKLY, WORKDAY, REST_DAY, HOLIDAY_PERIOD;
+
+    val usesCalendar get() = this != DAILY && this != WEEKLY
+}
 enum class EditScope { SINGLE, SERIES }
 enum class Priority { NORMAL, LOW, MEDIUM, HIGH }
 
@@ -34,9 +38,13 @@ data class RecurrenceRule(
 ) {
     init {
         require(interval > 0) { "重复间隔必须为正数" }
-        require((frequency == Frequency.WEEKLY && weekdays.isNotEmpty()) ||
-            (frequency == Frequency.DAILY && weekdays.isEmpty())) { "每周重复必须选择周几；每日重复不接受周几" }
+        require(if (frequency == Frequency.WEEKLY) weekdays.isNotEmpty() else weekdays.isEmpty()) {
+            "每周重复必须选择周几，其他规则不接受星期选项"
+        }
+        require(!frequency.usesCalendar || interval == 1) { "日历规则的间隔固定为 1" }
     }
+
+    val calendarRegion get() = "CN-MAINLAND".takeIf { frequency.usesCalendar }
 }
 
 data class TaskOccurrence(
@@ -55,9 +63,17 @@ data class TaskOccurrence(
     val createdAt: Long = 0,
     val reminder: ReminderSetting? = null,
     val reminderDeliveryStatus: String? = null,
+    val completedAt: Long? = null, val historyContentOrigin: String? = null,
+    val qualification: OccurrenceQualification = OccurrenceQualification.MATCH,
+    val decisionStamp: String? = null,
 )
 
-/** UI write model. Time is display-only in 2C, not an alarm. */
+data class DecisionDay(
+    val tasks: List<TaskOccurrence>,
+    val calendar: com.dailyflow.app.calendar.CalendarClassification? = null,
+)
+
+/** Task and reminder form values, saved together. */
 data class TaskDraft(
     val title: String = "",
     val note: String = "",

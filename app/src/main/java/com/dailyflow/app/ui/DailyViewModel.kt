@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.dailyflow.app.domain.*
+import com.dailyflow.app.data.WeekBrowsePreference
+import com.dailyflow.app.backup.BackupDiskSpace
 import com.dailyflow.app.reminders.ReminderDeviceClock
 import com.dailyflow.app.reminders.reminderTime
 import java.time.Clock
@@ -14,23 +16,53 @@ import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
 data class DayUiState(val date: LocalDate, val tasks: List<TaskOccurrence> = emptyList(), val error: String? = null,
-    val loading: Boolean = false, val readFailed: Boolean = false, val options: TaskListOptions = TaskListOptions(), val ordering: Boolean = false) {
+    val loading: Boolean = false, val readFailed: Boolean = false, val options: TaskListOptions = TaskListOptions(), val ordering: Boolean = false,
+    val calendarPending: List<TaskOccurrence> = emptyList()) {
     val visibleTasks: List<TaskOccurrence> get() = organizeTasks(tasks, options)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle()) : ViewModel() {
+class DailyViewModel(private val repository: TaskRepository, private val clock: Clock = ReminderDeviceClock(), private val saved: SavedStateHandle = SavedStateHandle(),
+    private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+    private val weekBrowse: WeekBrowsePreference? = null,
+) : ViewModel() {
+    val calendarRuleEditingEnabled get() = repository.calendarRuleEditingEnabled
     private val selected = MutableStateFlow(runCatching { LocalDate.parse(saved.get<String>("selectedDate")) }.getOrElse { LocalDate.now(clock) })
+    private var storedWeek = weekBrowse?.read()
+    private val weekAnchor = saved.getStateFlow<String?>("weekAnchor", storedWeek?.toString())
+    private val weekWrites = Channel<LocalDate>(Channel.CONFLATED)
+    private var requestedWeek: LocalDate? = null
+    private val mutableWeekSaveFailed = MutableStateFlow(false)
+    val weekSaveFailed = mutableWeekSaveFailed.asStateFlow()
+    val weekVisible = saved.getStateFlow("weekVisible", false)
+    private val weekRefresh = MutableStateFlow(0)
+    val weekState: StateFlow<WeekUiState> = combine(weekAnchor, weekVisible, weekRefresh) { anchor, visible, _ ->
+        if (visible) anchor?.let(LocalDate::parse) else null
+    }.flatMapLatest { monday ->
+        if (monday == null) flowOf(WeekUiState())
+        else flow {
+            emit(WeekUiState(monday, LocalDate.now(clock), loading = true))
+            repository.observeWeek(monday).collect { days ->
+                emit(WeekUiState(monday, LocalDate.now(clock), days))
+            }
+        }.catch { cause ->
+            if (cause !is Exception || cause is CancellationException) throw cause
+            emit(WeekUiState(monday, LocalDate.now(clock), readFailed = true))
+        }
+    }.let { week -> combine(week, selected) { state, date -> state.copy(selected = date) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(0, 0), WeekUiState())
+
     private val actionError = MutableStateFlow<String?>(null)
     private val refresh = MutableStateFlow(0)
     private val options = MutableStateFlow(TaskListOptions(
         query = saved.get<String>("listQuery").orEmpty().take(4000),
         completion = runCatching { CompletionFilter.valueOf(saved.get<String>("listCompletion").orEmpty()) }.getOrDefault(CompletionFilter.ALL),
         priority = runCatching { Priority.valueOf(saved.get<String>("listPriority").orEmpty()).organizedPriority() }.getOrNull(),
-        sort = runCatching { TaskSort.valueOf(saved.get<String>("listSort").orEmpty()) }.getOrDefault(TaskSort.MANUAL)))
+        sort = taskOrder?.sort?.value ?: runCatching { TaskSort.valueOf(saved.get<String>("listSort").orEmpty()) }.getOrDefault(TaskSort.MANUAL)))
     private val ordering = MutableStateFlow(false)
     private val restoredEditor = DraftStateCodec.decodeEditor(saved["editorDraft"])
     private val mutableInteraction = MutableStateFlow(restoredEditor?.let { TaskInteractionState(page=TaskPage.EDITOR,editor=it,message="已恢复未保存的任务草稿") } ?: TaskInteractionState())
@@ -38,16 +70,83 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     private val pending = MutableStateFlow<Set<String>>(emptySet())
     val completionPending: StateFlow<Set<String>> = pending.asStateFlow()
     private val dayData = combine(selected, refresh) { date, _ -> date }.flatMapLatest { date ->
-        repository.observeDay(date).map { DayUiState(date, it) }
+        repository.observePlannedDay(date).map { rows ->
+            DayUiState(date, rows.filter { it.qualification == OccurrenceQualification.MATCH },
+                calendarPending = rows.filter { it.qualification == OccurrenceQualification.PENDING })
+        }
             .onStart { emit(DayUiState(date, loading = true)) }
             .catch { emit(DayUiState(date, error = "无法读取本地任务", readFailed = true)) }
     }
     val state: StateFlow<DayUiState> = combine(dayData, actionError, options, ordering) { data, error, selection, busy ->
         data.copy(error = error ?: data.error, options = selection, ordering = busy) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value))
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DayUiState(selected.value, loading = true))
 
     init { viewModelScope.launch(start=kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { interaction.collect { saved["editorDraft"]=DraftStateCodec.encodeEditor(it.editor) } } }
+    init {
+        if (weekBrowse != null) {
+            viewModelScope.launch {
+                for (monday in weekWrites) {
+                    val stored = storedWeek == monday || weekBrowse.save(monday)
+                    if (stored) storedWeek = monday
+                    if (requestedWeek == monday) {
+                        requestedWeek = null
+                        saved["weekAnchor"] = monday.toString()
+                        mutableWeekSaveFailed.value = !stored
+                    }
+                }
+            }
+        }
+        if (taskOrder != null) {
+            if (taskOrder.sort.value == null && saved.get<String>("listSort") != null) taskOrder.set(options.value.sort)
+            viewModelScope.launch {
+                taskOrder.sort.collect { sort ->
+                    if (sort != null && sort != options.value.sort) setOptions(options.value.copy(sort = sort))
+                }
+            }
+        }
+    }
     fun selectDate(date: LocalDate) { actionError.value = null; selected.value = date; saved["selectedDate"]=date.toString() }
+    fun openWeek() {
+        if (interaction.value.page != TaskPage.LIST || interaction.value.busy) return
+        if (requestedWeek == null) {
+            setWeek(weekAnchor.value?.let(LocalDate::parse) ?: LocalDate.now(clock))
+        }
+        saved["weekVisible"] = true
+    }
+    fun closeWeek() { saved["weekVisible"] = false }
+    fun previousWeek() = shiftWeek(-1)
+    fun nextWeek() = shiftWeek(1)
+    fun currentWeek() {
+        val monday = mondayOf(LocalDate.now(clock))
+        if (requestedWeek == null && weekAnchor.value == monday.toString()) retryWeek()
+        setWeek(monday)
+    }
+    fun retryWeekSave() {
+        weekAnchor.value?.let(LocalDate::parse)?.let(::setWeek)
+    }
+    fun retryWeek() { weekRefresh.value++ }
+    fun openWeekDay(date: LocalDate) {
+        val monday = weekAnchor.value?.let(LocalDate::parse) ?: return
+        if (!weekVisible.value || date !in monday..monday.plusDays(6) || date !in weekDateRange) return
+        selectDate(date)
+        closeWeek()
+    }
+    private fun shiftWeek(weeks: Long) {
+        val monday = requestedWeek ?: weekAnchor.value?.let(LocalDate::parse) ?: return
+        val target = monday.plusWeeks(weeks)
+        if (target in mondayOf(weekDateRange.start)..mondayOf(weekDateRange.endInclusive)) setWeek(target)
+    }
+    private fun setWeek(date: LocalDate) {
+        val monday = mondayOf(date)
+        if (weekBrowse == null) {
+            saved["weekAnchor"] = monday.toString()
+        } else if (requestedWeek != monday && (requestedWeek != null ||
+                weekAnchor.value != monday.toString() || storedWeek != monday)) {
+            requestedWeek = monday
+            weekWrites.trySend(monday)
+        }
+    }
+
     fun today() = selectDate(LocalDate.now(clock))
     fun previousDay() = selectDate(selected.value.minusDays(1))
     fun nextDay() = selectDate(selected.value.plusDays(1))
@@ -61,7 +160,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     fun setSearchQuery(value: String) = setOptions(options.value.copy(query = value.take(4000)))
     fun setCompletionFilter(value: CompletionFilter) = setOptions(options.value.copy(completion = value))
     fun setPriorityFilter(value: Priority?) = setOptions(options.value.copy(priority = value?.organizedPriority()))
-    fun setSort(value: TaskSort) = setOptions(options.value.copy(sort = value))
+    fun setSort(value: TaskSort) {
+        taskOrder?.set(value)
+        setOptions(options.value.copy(sort = value))
+    }
     fun clearListCriteria() = setOptions(TaskListOptions(sort = options.value.sort))
     fun moveTask(task: TaskOccurrence, neighbour: TaskOccurrence) {
         if (ordering.value || interaction.value.busy || options.value.sort != TaskSort.MANUAL || options.value.hasCriteria ||
@@ -89,6 +191,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             mutableInteraction.value = interaction.value.copy(error = "请先保存或取消当前编辑，再打开今日清单")
             return
         }
+        closeWeek()
         mutableInteraction.value = TaskInteractionState(); today()
     }
     fun openReminderTask(taskId: String, date: LocalDate) {
@@ -96,6 +199,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             mutableInteraction.value = interaction.value.copy(error = "请先保存或取消当前编辑，再打开提醒")
             return
         }
+        closeWeek()
         selectDate(date)
         viewModelScope.launch {
             try {
@@ -111,6 +215,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             mutableInteraction.value = interaction.value.copy(error = "请先保存或取消当前编辑，再打开桌面任务")
             return
         }
+        closeWeek()
         selectDate(date)
         viewModelScope.launch {
             try {
@@ -150,6 +255,7 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     }
     fun setNewRepeat(frequency: Frequency?) {
         if (interaction.value.editor?.taskId != null) return
+        if (frequency?.usesCalendar == true && !calendarRuleEditingEnabled) return
         changeDraft { draft -> draft.copy(rule = frequency?.let {
             RecurrenceRule(it, weekdays = if (it == Frequency.WEEKLY) setOf(draft.date.dayOfWeek) else emptySet())
         }, reminder = draft.reminder?.let { if (frequency != null) it.copy(offsetDays=0) else it }) }
@@ -214,7 +320,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 selectDate(if (editor.dateLocked) requireNotNull(editor.occurrenceDate) else editor.draft.date)
                 mutableInteraction.value = TaskInteractionState(message = if (editor.taskId == null) "已创建任务" else "已保存修改")
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "保存失败，内容已保留，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "保存失败，内容已保留，请重试"
+                mutableInteraction.value = interaction.value.copy(busy = false, error = error)
+            }
         }
     }
     fun requestDelete(task: TaskOccurrence) {
@@ -235,7 +344,10 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 repository.delete(prompt.task.taskId, prompt.task.date, if (prompt.task.recurring) prompt.scope else EditScope.SINGLE)
                 mutableInteraction.value = TaskInteractionState(message = "已删除任务")
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { mutableInteraction.value = interaction.value.copy(busy = false, error = "删除失败，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "删除失败，请重试"
+                mutableInteraction.value = interaction.value.copy(busy = false, error = error)
+            }
         }
     }
     fun requestBack() {
@@ -264,20 +376,27 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
                 repository.setCompleted(task.taskId, task.date, completed); actionError.value = null
                 mutableInteraction.value = interaction.value.copy(message = if (completed) "已完成" else "已撤销完成", error = null)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { actionError.value = "保存失败，请重试"; mutableInteraction.value = interaction.value.copy(error = "保存失败，请重试") }
+            catch (e: Exception) {
+                val error = if (BackupDiskSpace.isFull(e)) BackupDiskSpace.TASK_WRITE_MESSAGE else "保存失败，请重试"
+                actionError.value = error
+                mutableInteraction.value = interaction.value.copy(error = error)
+            }
             finally { pending.value = pending.value - key }
         }
     }
-    class Factory(private val repository: TaskRepository) : ViewModelProvider.Factory {
+    class Factory(private val repository: TaskRepository,
+        private val taskOrder: com.dailyflow.app.data.TaskOrderPreference? = null,
+        private val weekBrowse: WeekBrowsePreference? = null,
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>,extras: CreationExtras): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() }) as T
+            return DailyViewModel(repository,saved=runCatching { extras.createSavedStateHandle() }.getOrElse { SavedStateHandle() },taskOrder=taskOrder,weekBrowse=weekBrowse) as T
         }
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(DailyViewModel::class.java))
-            return DailyViewModel(repository) as T
+            return DailyViewModel(repository,taskOrder=taskOrder,weekBrowse=weekBrowse) as T
         }
     }
 }

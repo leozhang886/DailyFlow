@@ -42,8 +42,41 @@ class UiExperienceTest{
         compose.waitForIdle()
     }
     @Test fun emptyStateOffersDirectCreation(){
+        // Room opens and loads on its own executor, outside the Compose idling resource.
+        compose.waitUntil(10000) { !model.state.value.loading }
+        assertFalse(model.state.value.readFailed)
         compose.onNodeWithTag("dailyList").performScrollToNode(hasTestTag("emptyCreate"));compose.onNodeWithTag("emptyCreate").performClick()
         compose.onNodeWithTag("taskTitle").assertIsDisplayed();assertEquals(TaskPage.EDITOR,model.interaction.value.page)
+    }
+    @Test fun firstTaskFromEmptyListPersistsAndCanBeCompletedUndoneAndDeleted() {
+        compose.waitUntil(10000) { !model.state.value.loading }
+        assertFalse(model.state.value.readFailed)
+        assertEquals(0,runBlocking{app.database.taskDao().taskCount()})
+        compose.onNodeWithTag("dailyList").performScrollToNode(hasTestTag("emptyCreate"))
+        compose.onNodeWithTag("emptyCreate").performClick()
+        val title = "主机验证首项任务"
+        compose.onNodeWithTag("taskTitle").performTextInput(title)
+        compose.onNodeWithTag("saveTask").performClick()
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.title == title }
+        compose.onNodeWithText(title).assertIsDisplayed()
+        val item = model.state.value.tasks.single()
+        assertEquals(title, runBlocking { app.database.taskDao().task(item.taskId)?.title })
+        compose.activityRule.scenario.recreate()
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.taskId == item.taskId }
+        compose.onNodeWithText(title).assertIsDisplayed().performClick()
+        compose.onNodeWithTag("detailCompletion").performClick()
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == true && model.completionPending.value.isEmpty() }
+        compose.onNodeWithTag("detailCompletion").performClick()
+        compose.waitUntil(10000) { model.state.value.tasks.singleOrNull()?.completed == false && model.completionPending.value.isEmpty() }
+        compose.onNodeWithText("返回").performClick()
+        compose.onNodeWithText(title).performClick()
+        compose.onNodeWithTag("deleteTask").performScrollTo().assertIsEnabled().performClick()
+        compose.waitUntil(10000) { model.interaction.value.deletePrompt != null }
+        compose.onNodeWithTag("confirmDelete").performClick()
+        compose.waitUntil(10000) { model.interaction.value.page == TaskPage.LIST && model.state.value.tasks.isEmpty() }
+        assertEquals(1,runBlocking{app.database.taskDao().taskCount()});assertNotNull(runBlocking{app.database.calendarDao().completed(item.taskId,item.date)})
+        compose.onNodeWithTag("dailyList").performScrollToNode(hasTestTag("emptyCreate"))
+        compose.onNodeWithTag("emptyCreate").assertIsDisplayed()
     }
     @Test fun invalidTitleFocusesVisibleFieldAndNeverWrites(){
         compose.onNodeWithTag("newTask").performClick();compose.onNodeWithTag("priority_HIGH").performScrollTo().performClick();compose.onNodeWithTag("saveTask").performClick()

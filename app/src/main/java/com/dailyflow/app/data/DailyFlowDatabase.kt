@@ -1,20 +1,26 @@
 package com.dailyflow.app.data
 
 import android.content.Context
+import com.dailyflow.app.calendar.*
 import com.dailyflow.app.reminders.*
 import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.dailyflow.app.backup.ActiveDatabase
+import com.dailyflow.app.backup.PreservingOpenHelper
 
 @Database(entities = [TaskEntity::class, RecurrenceRuleEntity::class, TaskDayStateEntity::class,
-    TaskExceptionEntity::class, CategoryEntity::class, RecurrenceVersionEntity::class, ReminderRuleEntity::class, ReminderOverrideEntity::class, ReminderDeliveryEntity::class, ReminderAlarmEntity::class], version = 5, exportSchema = true)
+    TaskExceptionEntity::class, CategoryEntity::class, RecurrenceVersionEntity::class, ReminderRuleEntity::class, ReminderOverrideEntity::class, ReminderDeliveryEntity::class, ReminderAlarmEntity::class, CalendarDatasetEntity::class, CalendarDayEntity::class, CalendarYearEntity::class, CompletedOccurrenceSnapshot::class,
+    PersonalDayOverride::class, HistoryAdjustmentEvent::class], version = SchemaContracts.currentVersion, exportSchema = true)
 @TypeConverters(RoomConverters::class)
 abstract class DailyFlowDatabase : RoomDatabase() {
+    abstract fun calendarDao(): CalendarDao
+    abstract fun calendarUserDao(): CalendarUserDao
     abstract fun taskDao(): TaskDao
     abstract fun reminderDao(): ReminderDao
     companion object {
-        fun open(context: Context, name: String = "dailyflow.db"): DailyFlowDatabase =
-            Room.databaseBuilder(context.applicationContext, DailyFlowDatabase::class.java, name).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        fun open(context: Context, name: String? = null): DailyFlowDatabase =
+            Room.databaseBuilder(context.applicationContext, DailyFlowDatabase::class.java, name ?: ActiveDatabase.selectedName(context)).openHelperFactory(PreservingOpenHelper()).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
     }
 }
 

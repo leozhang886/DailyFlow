@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-11 DailyFlow 1.1A 周视图正式验收
+
+节点 54 的第二轮独立审计判定 A，范围为 Windows 主机。主要复验覆盖冷启动恢复浏览周和香港本地午夜自动刷新。main 使用同一份业务源码及构建配置，并继续指向原 versionCode 14 的 Debug APK。[验收证据](https://github.com/leozhang886/DailyFlow/releases/tag/v1.1A-audited)
+
 ## 2026-12-09 历史归档第五批
 
 归档 1.1A 原始送审和 audit-fix1 两个节点。原始送审独立 B，整改为开发 A、待第二轮独立审计。两份 APK 为 Debug 历史附件。main 业务源码保持 0.6.0。[54 节点总索引](VERSION-INDEX.md)

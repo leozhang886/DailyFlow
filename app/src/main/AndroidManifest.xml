@@ -20,6 +20,7 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".widget.WidgetClickReceiver" android:exported="false" />
         <receiver android:name=".reminders.ReminderReceiver" android:exported="false" />
         <receiver android:name=".reminders.ReminderBootReceiver" android:exported="false">
             <intent-filter>
@@ -31,5 +32,7 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <service android:name=".widget.WidgetTaskListService"
+            android:exported="false" android:permission="android.permission.BIND_REMOTEVIEWS" />
     </application>
 </manifest>

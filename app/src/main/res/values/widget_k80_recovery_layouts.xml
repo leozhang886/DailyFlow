@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="widget_k80_recovery_status" type="layout">@layout/widget_k80_native</item>
+    <item name="widget_k80_recovery_tasks" type="layout">@layout/widget_k80_native</item>
+</resources>
