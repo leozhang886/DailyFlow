@@ -11,12 +11,12 @@ android {
         applicationId = "com.dailyflow.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
+        versionCode = 15
         versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
-        debug { versionNameSuffix = "-week-view-audit-fix1" }
+        debug { versionNameSuffix = "-monthly-repeat-dev" }
         release {
             isDebuggable = false
             isMinifyEnabled = false

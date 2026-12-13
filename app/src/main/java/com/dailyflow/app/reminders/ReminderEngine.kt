@@ -160,9 +160,9 @@ class ReminderEngine(private val db: DailyFlowDatabase, private val scheduler: R
         // Reissue an eligible overdue occurrence under fresh proof. A stale broadcast never posts it.
         val overdue = old?.takeIf { it.dueAt <= now.toEpochMilli() && now.toEpochMilli() - it.dueAt <= LATE_WINDOW }
             ?.let { state.due(now, zoneId, it.date, it.dueAt).firstOrNull() }
-        val next = overdue ?: state.next(now, zoneId)
         val maintenanceDate = today.plusDays(1)
         val maintenance = maintenanceDate.atTime(0, 5).atZone(zoneId).toInstant().toEpochMilli()
+        val next = overdue ?: state.next(now, zoneId, through = maintenance)
         val selected = next?.takeIf { it.dueAt <= maintenance }
         val key = selected?.key ?: ReminderKey(MAINTENANCE, maintenanceDate)
         val due = selected?.dueAt ?: maintenance

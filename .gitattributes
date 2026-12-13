@@ -1,0 +1,2 @@
+# These assets are verified against the SHA-256 of their original bytes.
+app/src/main/assets/annual-calendars/*.dailyflow-calendar.json -text

@@ -255,10 +255,19 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
     }
     fun setNewRepeat(frequency: Frequency?) {
         if (interaction.value.editor?.taskId != null) return
-        if (frequency?.usesCalendar == true && !calendarRuleEditingEnabled) return
+        if (frequency == Frequency.MONTHLY_PAUSED || (frequency?.usesCalendar == true && !calendarRuleEditingEnabled)) return
         changeDraft { draft -> draft.copy(rule = frequency?.let {
-            RecurrenceRule(it, weekdays = if (it == Frequency.WEEKLY) setOf(draft.date.dayOfWeek) else emptySet())
+            RecurrenceRule(it, weekdays = if (it == Frequency.WEEKLY) setOf(draft.date.dayOfWeek) else emptySet(),
+                monthDay = if (it == Frequency.MONTHLY) draft.rule?.monthDay ?: draft.date.dayOfMonth else null)
         }, reminder = draft.reminder?.let { if (frequency != null) it.copy(offsetDays=0) else it }) }
+    }
+    fun setMonthlyDay(day: Int) = changeDraft { draft ->
+        if (day in 1..31 && interaction.value.editor?.taskId == null && draft.rule?.frequency == Frequency.MONTHLY)
+            draft.copy(rule = draft.rule.copy(monthDay = day))
+        else draft
+    }
+    fun useSameDayReminder() = changeDraft { draft ->
+        draft.copy(reminder = draft.reminder?.copy(offsetDays = 0), reminderEdited = true)
     }
     fun toggleWeekday(day: java.time.DayOfWeek) {
         if (interaction.value.editor?.taskId != null) return
@@ -305,7 +314,9 @@ class DailyViewModel(private val repository: TaskRepository, private val clock: 
             val reminder = editor.draft.reminder
             val series = editor.draft.rule != null && (editor.taskId == null || editor.scope == EditScope.SERIES)
             if (reminder?.enabled == true && (editor.taskId == null || editor.draft.reminderEdited)) {
-                if (series) require(reminder.offsetDays == 0) { "系列提醒在每个有效实例当天" }
+                if (series) require(reminder.offsetDays == 0 ||
+                    (editor.taskId != null && editor.draft.rule?.frequency?.isMonthly == true &&
+                        reminder.offsetDays == editor.original.reminder?.offsetDays)) { "系列提醒在每个有效实例当天" }
                 else require(reminderTime(editor.draft.date,reminder,clock.zone) > clock.instant()) { "提醒时间已过去，请选择未来时间" }
             }
         }

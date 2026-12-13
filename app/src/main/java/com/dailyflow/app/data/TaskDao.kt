@@ -43,6 +43,8 @@ interface TaskDao {
     @Query("SELECT * FROM recurrence_versions WHERE taskId=:id AND effectiveFrom<=:date ORDER BY effectiveFrom DESC LIMIT 1") suspend fun version(id: String,date: LocalDate): RecurrenceVersionEntity?
     @Query("SELECT * FROM recurrence_versions WHERE taskId=:id ORDER BY effectiveFrom") suspend fun versions(id: String): List<RecurrenceVersionEntity>
     @Query("DELETE FROM recurrence_versions WHERE taskId=:id AND effectiveFrom>=:date") suspend fun deleteFutureVersions(id: String,date: LocalDate)
+    @Query("DELETE FROM recurrence_versions WHERE taskId=:id AND effectiveFrom=:date")
+    suspend fun deleteVersion(id: String, date: LocalDate)
     @Insert suspend fun insertVersion(version: RecurrenceVersionEntity)
     @Query("SELECT * FROM task_exceptions WHERE taskId=:id ORDER BY date DESC") fun observeExceptions(id: String): Flow<List<TaskExceptionEntity>>
     @Query("DELETE FROM task_exceptions WHERE taskId=:id AND date=:date") suspend fun deleteException(id: String,date: LocalDate)

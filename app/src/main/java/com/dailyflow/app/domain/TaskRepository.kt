@@ -14,6 +14,11 @@ interface TaskRepository {
     fun observeHistory(from: LocalDate, to: LocalDate): Flow<List<TaskOccurrence>> = kotlinx.coroutines.flow.flowOf(emptyList())
     suspend fun changeRecurrence(taskId: String, effectiveFrom: LocalDate, rule: RecurrenceRule, expectedRevision: Long,
         today: () -> LocalDate = { LocalDate.now() }): Unit = throw UnsupportedOperationException()
+    suspend fun rescheduleRecurrence(taskId: String, previous: RuleChange, effectiveFrom: LocalDate, rule: RecurrenceRule,
+        expectedRevision: Long, today: () -> LocalDate): Unit = throw UnsupportedOperationException()
+    suspend fun setMonthlyPaused(taskId: String, paused: Boolean, expectedRevision: Long): Boolean =
+        throw UnsupportedOperationException()
+    suspend fun endMonthlySeries(taskId: String, expectedRevision: Long): Unit = throw UnsupportedOperationException()
     suspend fun recoverException(taskId: String, date: LocalDate, restoreDeleted: Boolean): Unit = throw UnsupportedOperationException()
     val calendarRuleEditingEnabled: Boolean get() = false
     fun observeDay(date: LocalDate): Flow<List<TaskOccurrence>>

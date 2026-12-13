@@ -35,7 +35,10 @@ internal fun occurrenceDecision(
         calendar?.officialGeneration, calendar?.personalGeneration, calendar?.classification?.type,
         calendar?.classification?.yearConfirmed, calendar?.classification?.inHolidayPeriod,
         calendar?.classification?.personalWorkStatus)
-    return OccurrenceDecision(qualification, stamp)
+    val versionedStamp = if (rule?.frequency?.isMonthly == true) {
+        decisionHash("monthly-occurrence", stamp, rule.monthDay)
+    } else stamp
+    return OccurrenceDecision(qualification, versionedStamp)
 }
 
 internal fun decisionHash(vararg values: Any?): String {

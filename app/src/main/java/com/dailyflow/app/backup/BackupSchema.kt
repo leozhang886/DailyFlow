@@ -52,11 +52,20 @@ data class BackupTable(val name: String, val columns: List<BackupColumn>, val ke
             requireBackup(interval in 1L..Int.MAX_VALUE.toLong())
             val mask = values["weekdayMask"] as Long; val frequency = values["frequency"]
             val standard = (frequency == "DAILY" && mask == 0L) || (frequency == "WEEKLY" && mask in 1L..127L)
-            val calendar = schemaVersion == 7 && frequency in setOf("WORKDAY", "REST_DAY", "HOLIDAY_PERIOD") && mask == 0L && interval == 1L
-            requireBackup(standard || calendar)
-            if("missingDayPolicy" in values) requireBackup(values["missingDayPolicy"]=="SKIP" &&
-                values["monthDay"]==null && values["monthOfYear"]==null &&
-                values["calendarRegion"]==(if(calendar) MAINLAND_REGION else null))
+            val calendar = schemaVersion >= 7 && frequency in setOf("WORKDAY", "REST_DAY", "HOLIDAY_PERIOD") && mask == 0L && interval == 1L
+            val monthly = schemaVersion == 8 && mask == 0L && interval == 1L &&
+                (frequency == "MONTHLY" || (frequency == "MONTHLY_PAUSED" && name == "recurrence_versions"))
+            requireBackup(standard || calendar || monthly)
+            if ("missingDayPolicy" in values) {
+                requireBackup(values["missingDayPolicy"] == "SKIP" && values["monthOfYear"] == null &&
+                    values["calendarRegion"] == if (calendar) MAINLAND_REGION else null)
+                if (monthly) {
+                    requireBackup((values["monthDay"] as? Long)?.let { it in 1L..31L } == true, "每月重复日期无效")
+                    for (key in listOf("effectiveFrom", "untilDate")) {
+                        (values[key] as? Long)?.let { requireBackup(LocalDate.ofEpochDay(it).year in 1..9999) }
+                    }
+                } else requireBackup(values["monthDay"] == null)
+            }
         }
         if(name=="calendar_datasets") {
             requireBackup(values["region"]=="CN-MAINLAND" && values["year"] as Long in 1..9999)
@@ -134,7 +143,7 @@ object BackupSchema {
         (base.take(2)+calendar+base.drop(2)+listOf(t("completed_occurrence_snapshots",s("taskId"),n("date"),s("title"),s("note"),n("scheduledMinute",true),n("priority"),n("completedAt"),n("capturedAt"),s("origin"),s("calendarDatasetId",true),keys=listOf("taskId","date"))))
             .map { it.copy(schemaVersion = 6) }
     }
-    val tables: List<BackupTable> = (v6Tables.map { table ->
+    private val v7Tables: List<BackupTable> = (v6Tables.map { table ->
         val added = when (table.name) {
             "calendar_datasets" -> listOf(n("formatVersion"), s("holidayPeriodsJson", true))
             "calendar_days" -> listOf(n("statutoryHoliday", true))
@@ -150,7 +159,14 @@ object BackupSchema {
             s("targetKind"), s("action"), s("source"), s("beforeJson"), s("afterJson"),
             n("recordedAt"), keys = listOf("eventId")),
     )).map { it.copy(schemaVersion = 7) }
-    fun tablesFor(version:Int):List<BackupTable> = when(version){5->v5Tables;6->v6Tables;7->tables;else->throw BackupFailure("不支持此数据库备份版本")}
+    val tables: List<BackupTable> = v7Tables.map { it.copy(schemaVersion = 8) }
+    fun tablesFor(version: Int): List<BackupTable> = when (version) {
+        5 -> v5Tables
+        6 -> v6Tables
+        7 -> v7Tables
+        8 -> tables
+        else -> throw BackupFailure("不支持此数据库备份版本")
+    }
     fun table(name: String) = tables.single { it.name == name }
     internal fun calendarMaximum(db: SupportSQLiteDatabase): Long = db.query(
         "SELECT COALESCE(MAX(revision),0) FROM (SELECT revision FROM calendar_years UNION ALL SELECT revision FROM personal_day_overrides)"
@@ -176,5 +192,18 @@ object BackupSchema {
         requireBackup(actual == tablesFor(db.version).map { it.name }.toSet(), "数据库含未知用户数据表，不能遗漏备份")
         checkColumns(db.version) { db.query(it) }
         if (db.version >= 6) com.dailyflow.app.calendar.CalendarDatabaseValidation.check(db)
+        if (db.version == 8) {
+            for (name in listOf("recurrence_rules", "recurrence_versions")) {
+                val rules = table(name)
+                db.query(rules.selectSql).use { cursor -> while (cursor.moveToNext()) rules.read(cursor) }
+            }
+            db.query("""SELECT 1 FROM tasks t JOIN recurrence_rules r ON t.id=r.taskId
+                WHERE r.frequency='MONTHLY' AND (t.startDate NOT BETWEEN ? AND ? OR r.untilDate < t.startDate)
+                UNION ALL SELECT 1 FROM recurrence_versions v JOIN tasks t ON t.id=v.taskId
+                WHERE v.frequency IN ('MONTHLY','MONTHLY_PAUSED') AND
+                (v.effectiveFrom < t.startDate OR (v.untilDate IS NOT NULL AND v.untilDate < v.effectiveFrom)) LIMIT 1""",
+                arrayOf(LocalDate.of(1, 1, 1).toEpochDay(), LocalDate.of(9999, 12, 31).toEpochDay()))
+                .use { requireBackup(!it.moveToFirst(), "月规则生效范围无效") }
+        }
     }
 }

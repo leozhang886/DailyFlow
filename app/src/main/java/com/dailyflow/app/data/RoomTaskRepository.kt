@@ -125,19 +125,79 @@ class RoomTaskRepository internal constructor(
             result
         } }.distinctUntilChanged()
     }
-    override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) = database.withTransaction {
+    override suspend fun changeRecurrence(taskId: String, effectiveFrom: LocalDate, rule: RecurrenceRule,
+        expectedRevision: Long, today: () -> LocalDate) =
+        saveRecurrence(taskId, effectiveFrom, rule, expectedRevision, today, previous = null)
+
+    override suspend fun rescheduleRecurrence(taskId: String, previous: RuleChange, effectiveFrom: LocalDate,
+        rule: RecurrenceRule, expectedRevision: Long, today: () -> LocalDate) =
+        saveRecurrence(taskId, effectiveFrom, rule, expectedRevision, today, previous)
+
+    private suspend fun saveRecurrence(taskId: String, effectiveFrom: LocalDate, rule: RecurrenceRule,
+        expectedRevision: Long, today: () -> LocalDate, previous: RuleChange?) = database.withTransaction {
         requireCalendarWriteSupport(rule)
-        val task=requireNotNull(dao.task(taskId)) { "任务不存在" }
+        val task = requireNotNull(dao.task(taskId)) { "任务不存在" }
         requireNotNull(dao.rule(taskId)) { "仅重复任务可修改规则" }
-        require(effectiveFrom>=today() && effectiveFrom>=task.startDate) { "生效日不得早于今天或系列开始日" }
-        require(rule.untilDate==null || rule.untilDate>=effectiveFrom) { "结束日不得早于生效日" }
-        require(task.stateRevision==expectedRevision) { "数据已变化，请重新打开规则页面" }
-        val entity=RecurrenceRuleEntity.from(taskId,rule)
-        dao.deleteFutureVersions(taskId,effectiveFrom)
-        dao.insertVersion(RecurrenceVersionEntity(taskId,effectiveFrom,entity.frequency,entity.interval,entity.weekdayMask,entity.untilDate,
-            entity.monthDay, entity.monthOfYear, entity.missingDayPolicy, entity.calendarRegion))
+        val currentDate = today()
+        require(effectiveFrom >= currentDate && effectiveFrom >= task.startDate) { "生效日不得早于今天或系列开始日" }
+        require(rule.untilDate == null || rule.untilDate >= effectiveFrom) { "结束日不得早于生效日" }
+        require(task.stateRevision == expectedRevision) { "数据已变化，请重新打开规则页面" }
+        require(task.stoppedFrom == null) { "系列已结束" }
+        require(rule.frequency != Frequency.MONTHLY_PAUSED &&
+            dao.version(taskId, currentDate)?.frequency != Frequency.MONTHLY_PAUSED) { "请先恢复该月系列" }
+        require(!rule.frequency.isMonthly || effectiveFrom.year in 1..9999) { "生效年份不受支持" }
+        if (previous != null) {
+            val saved = dao.version(taskId, previous.effectiveFrom)
+            require(previous.effectiveFrom > currentDate && saved?.effectiveFrom == previous.effectiveFrom &&
+                saved.toDomain() == previous.rule) { "预约规则已改变，请刷新后重试" }
+            dao.deleteVersion(taskId, previous.effectiveFrom)
+        }
+        dao.deleteFutureVersions(taskId, effectiveFrom)
+        insertRuleVersion(taskId, effectiveFrom, rule)
         bumpRevision(task)
     }
+
+    override suspend fun setMonthlyPaused(taskId: String, paused: Boolean, expectedRevision: Long): Boolean =
+        database.withTransaction {
+            val now = LocalDate.now(clock)
+            val task = requireNotNull(dao.task(taskId)) { "任务不存在" }
+            require(now.year in 1..9999 && task.startDate <= now && task.stoppedFrom == null) { "系列尚未开始或已终止" }
+            val active = (dao.version(taskId, now)?.toDomain() ?: dao.rule(taskId)?.toDomain())
+            require(active != null && active.frequency.isMonthly) { "仅当前月重复系列支持暂停或恢复" }
+            require(active.untilDate == null || active.untilDate >= now) { "系列已过结束日" }
+            val target = if (paused) Frequency.MONTHLY_PAUSED else Frequency.MONTHLY
+            if (active.frequency == target) return@withTransaction false
+            require(task.stateRevision == expectedRevision) { "数据已变化，请刷新后重试" }
+            val future = dao.versions(taskId).firstOrNull { it.effectiveFrom > now }
+            require(future == null) { "请先处理 ${future?.effectiveFrom} 的预约规则" }
+            dao.deleteVersion(taskId, now)
+            insertRuleVersion(taskId, now, active.copy(frequency = target))
+            bumpRevision(task)
+            true
+        }
+
+    override suspend fun endMonthlySeries(taskId: String, expectedRevision: Long) = database.withTransaction {
+        val task = requireNotNull(dao.task(taskId)) { "任务不存在" }
+        val today = LocalDate.now(clock)
+        val frequency = dao.version(taskId, today)?.frequency ?: dao.rule(taskId)?.frequency
+        require(frequency?.isMonthly == true && task.stoppedFrom == null) { "月系列已经终止或已换为其他规则" }
+        require(task.stateRevision == expectedRevision) { "数据已变化，请刷新后重试" }
+        preserveCompletedContent(taskId)
+        stopSeries(task, today)
+    }
+
+    private suspend fun stopSeries(task: TaskEntity, boundary: LocalDate) {
+        dao.updateTask(task.copy(stoppedFrom = task.stoppedFrom?.let { minOf(it, boundary) } ?: boundary,
+            stateRevision = Math.addExact(task.stateRevision, 1), updatedAt = clock.millis()))
+    }
+
+    private suspend fun insertRuleVersion(taskId: String, date: LocalDate, rule: RecurrenceRule) {
+        val entity = RecurrenceRuleEntity.from(taskId, rule)
+        dao.insertVersion(RecurrenceVersionEntity(taskId, date, entity.frequency, entity.interval,
+            entity.weekdayMask, entity.untilDate, entity.monthDay, entity.monthOfYear, entity.missingDayPolicy,
+            entity.calendarRegion))
+    }
+
     override suspend fun recoverException(taskId: String,date: LocalDate,restoreDeleted: Boolean) = database.withTransaction {
         val task=requireNotNull(dao.task(taskId)) { "任务不存在" }
         preserveCompletedContent(taskId)
@@ -243,6 +303,7 @@ class RoomTaskRepository internal constructor(
 
     override suspend fun createTask(draft: TaskDraft): String {
         requireCalendarWriteSupport(draft.rule)
+        require(draft.rule?.frequency != Frequency.MONTHLY_PAUSED) { "不能创建已暂停的系列" }
         draft.validate()
         val id = UUID.randomUUID().toString()
         database.withTransaction {
@@ -280,10 +341,17 @@ class RoomTaskRepository internal constructor(
             true
         }
 
+    private suspend fun draftRule(taskId: String, date: LocalDate, scope: EditScope): RecurrenceRule? {
+        val initial = dao.rule(taskId)?.toDomain()
+        val version = dao.version(taskId, date)?.toDomain()
+        return if (scope == EditScope.SINGLE || initial?.frequency?.isMonthly == true ||
+            version?.frequency?.isMonthly == true) version ?: initial else initial
+    }
+
     override suspend fun loadDraft(taskId: String, date: LocalDate, scope: EditScope): TaskDraft? = database.withTransaction {
         val task = dao.task(taskId) ?: return@withTransaction null
         requireOccurrence(taskId, date)
-        val rule = if(scope==EditScope.SINGLE) dao.version(taskId,date)?.toDomain()?:dao.rule(taskId)?.toDomain() else dao.rule(taskId)?.toDomain()
+        val rule = draftRule(taskId, date, scope)
         val single = scope == EditScope.SINGLE && rule != null
         val exception = if (single) dao.exception(taskId, date) else null
         TaskDraft(exception?.titleOverride ?: task.title, exception?.noteOverride ?: task.note,
@@ -299,7 +367,7 @@ class RoomTaskRepository internal constructor(
         draft.validate(allowOutOfRuleDate = scope == EditScope.SINGLE)
         requireOccurrence(taskId, occurrenceDate)
         val task = requireNotNull(dao.task(taskId))
-        val rule = if(scope==EditScope.SINGLE) dao.version(taskId,occurrenceDate)?.toDomain()?:dao.rule(taskId)?.toDomain() else dao.rule(taskId)?.toDomain()
+        val rule = draftRule(taskId, occurrenceDate, scope)
         if(rule==null && draft.date!=task.startDate)require(!hasProtectedHistory(taskId)) { "已完成历史的原始日期受保护，请新建任务或保留原日期" }
         val currentReminder = reminders.setting(taskId, occurrenceDate, scope, rule != null)
         require(draft.rule == rule) { "本阶段不修改既有重复规则" }
@@ -319,7 +387,8 @@ class RoomTaskRepository internal constructor(
             }
         }
         if (draft.reminderEdited || (draft.reminder != null && draft.reminder != currentReminder))
-            reminders.save(taskId, if (rule != null && scope == EditScope.SINGLE) occurrenceDate else draft.date, scope, rule != null, draft.reminder)
+            reminders.save(taskId, if (rule != null && scope == EditScope.SINGLE) occurrenceDate else draft.date, scope, rule != null, draft.reminder,
+                preserveMonthlyOffset = rule?.frequency?.isMonthly == true)
         if (historical) recordTaskHistory(taskId, occurrenceDate, HistoryAction.EDIT_TASK_DAY,
             before, editorialValue(taskId, if (rule == null) draft.date else occurrenceDate))
     }
@@ -348,7 +417,7 @@ class RoomTaskRepository internal constructor(
         val task = dao.task(taskId) ?: return@withTransaction CompletionResult.MISSING
         val frequency = dao.version(taskId, date)?.frequency ?: dao.rule(taskId)?.frequency
         // Old widget snapshots have no calendar or personal-day generation proof.
-        if (frequency?.usesCalendar == true) return@withTransaction CompletionResult.STALE
+        if (frequency?.usesCalendar == true || frequency?.isMonthly == true) return@withTransaction CompletionResult.STALE
         if (!occurrenceValid(taskId,date)) return@withTransaction CompletionResult.MISSING
         val actual = dao.dayState(taskId, date)?.completed ?: false
         if (task.stateRevision != expectedRevision || actual != expectedCompleted || target == expectedCompleted)
@@ -391,7 +460,9 @@ class RoomTaskRepository internal constructor(
             dao.saveDayState(TaskDayStateEntity(taskId, date, true, at))
         }
         else dao.deleteDayState(taskId, date)
-        dao.updateTask(task.copy(stateRevision = task.stateRevision + 1))
+        val frequency = dao.version(taskId, date)?.frequency ?: dao.rule(taskId)?.frequency
+        dao.updateTask(task.copy(stateRevision = task.stateRevision + 1,
+            updatedAt = if (!completed && frequency?.isMonthly == true) clock.millis() else task.updatedAt))
     }
 
     override suspend fun updateContent(taskId: String, date: LocalDate, title: String, note: String, scope: EditScope) = database.withTransaction {
@@ -420,9 +491,7 @@ class RoomTaskRepository internal constructor(
             val historical = scope == EditScope.SINGLE && date < LocalDate.now(clock)
             val before = if (historical) editorialValue(taskId, date) else null
             if(dao.rule(taskId)!=null || hasProtectedHistory(taskId)) {
-                val boundary=LocalDate.now(clock)
-                dao.updateTask(existing.copy(stoppedFrom=existing.stoppedFrom?.let{minOf(it,boundary)}?:boundary,
-                    stateRevision=Math.addExact(existing.stateRevision,1),updatedAt=clock.millis()))
+                stopSeries(existing, LocalDate.now(clock))
             } else dao.deleteTask(taskId)
             if (historical) recordTaskHistory(taskId, date, HistoryAction.SKIP_TASK_DAY, before, null)
         } else {

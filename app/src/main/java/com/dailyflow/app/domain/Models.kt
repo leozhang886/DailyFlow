@@ -23,9 +23,10 @@ fun validateContent(title: String, note: String) {
 }
 
 enum class Frequency {
-    DAILY, WEEKLY, WORKDAY, REST_DAY, HOLIDAY_PERIOD;
+    DAILY, WEEKLY, WORKDAY, REST_DAY, HOLIDAY_PERIOD, MONTHLY, MONTHLY_PAUSED;
 
-    val usesCalendar get() = this != DAILY && this != WEEKLY
+    val usesCalendar get() = this == WORKDAY || this == REST_DAY || this == HOLIDAY_PERIOD
+    val isMonthly get() = this == MONTHLY || this == MONTHLY_PAUSED
 }
 enum class EditScope { SINGLE, SERIES }
 enum class Priority { NORMAL, LOW, MEDIUM, HIGH }
@@ -35,6 +36,7 @@ data class RecurrenceRule(
     val interval: Int = 1,
     val weekdays: Set<DayOfWeek> = emptySet(),
     val untilDate: LocalDate? = null,
+    val monthDay: Int? = null,
 ) {
     init {
         require(interval > 0) { "重复间隔必须为正数" }
@@ -42,6 +44,10 @@ data class RecurrenceRule(
             "每周重复必须选择周几，其他规则不接受星期选项"
         }
         require(!frequency.usesCalendar || interval == 1) { "日历规则的间隔固定为 1" }
+        if (frequency.isMonthly) {
+            require(interval == 1 && monthDay != null && monthDay in 1..31) { "每月重复须选择 1 至 31 日" }
+            require(untilDate == null || untilDate.year in 1..9999) { "结束年份不受支持" }
+        } else require(monthDay == null) { "该规则不支持每月日期" }
     }
 
     val calendarRegion get() = "CN-MAINLAND".takeIf { frequency.usesCalendar }
@@ -87,6 +93,7 @@ data class TaskDraft(
     fun validate(allowOutOfRuleDate: Boolean = false) {
         validateContent(title.trim(), note)
         require(scheduledMinute == null || scheduledMinute in 0..1439) { "时间无效" }
+        require(rule?.frequency?.isMonthly != true || date.year in 1..9999) { "开始年份不受支持" }
         require(allowOutOfRuleDate || rule?.untilDate == null || rule.untilDate >= date) { "结束日期不得早于开始日期" }
     }
 }

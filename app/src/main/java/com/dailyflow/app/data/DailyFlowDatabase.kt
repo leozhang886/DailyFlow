@@ -20,7 +20,7 @@ abstract class DailyFlowDatabase : RoomDatabase() {
     abstract fun reminderDao(): ReminderDao
     companion object {
         fun open(context: Context, name: String? = null): DailyFlowDatabase =
-            Room.databaseBuilder(context.applicationContext, DailyFlowDatabase::class.java, name ?: ActiveDatabase.selectedName(context)).openHelperFactory(PreservingOpenHelper()).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).build()
+            Room.databaseBuilder(context.applicationContext, DailyFlowDatabase::class.java, name ?: ActiveDatabase.selectedName(context)).openHelperFactory(PreservingOpenHelper()).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8).build()
     }
 }
 

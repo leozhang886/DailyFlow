@@ -16,7 +16,9 @@ class ReminderSnapshot(
     val configurations: List<ReminderRuleEntity>, val overrides: List<ReminderOverrideEntity>, val deliveries: List<ReminderDeliveryEntity>,
 ) {
     private val rulesById = rules.associateBy { it.taskId }
-    private val versionsById = versions.groupBy { it.taskId }
+    private val versionsById = versions.groupBy { it.taskId }.mapValues { (_, versions) ->
+        versions.sortedBy { it.effectiveFrom }
+    }
     private val exceptionsByKey = exceptions.associateBy { ReminderKey(it.taskId, it.date) }
     private val statesByKey = states.associateBy { ReminderKey(it.taskId, it.date) }
     private val configById = configurations.associateBy { it.taskId }
@@ -28,6 +30,12 @@ class ReminderSnapshot(
     internal val usesCalendar get() = (rulesById.values.any { it.frequency.usesCalendar } ||
         versionsById.values.any { versions -> versions.any { it.frequency.usesCalendar } })
 
+    private fun versionAt(taskId: String, date: LocalDate): RecurrenceVersionEntity? =
+        versionsById[taskId]?.let { versions ->
+            val index = versions.binarySearchBy(date) { it.effectiveFrom }
+            versions.getOrNull(if (index >= 0) index else -index - 2)
+        }
+
     fun plan(key: ReminderKey, zone: ZoneId, excludeSent: Boolean = true, today: LocalDate = key.date): ReminderPlan? =
         plan(key, zone, excludeSent, today) { true }
 
@@ -38,12 +46,10 @@ class ReminderSnapshot(
         val ex = exceptionsByKey[key]
         val completed = statesByKey[key]?.completed == true
         if (completed) return null
-        val version = versionsById[task.id]?.filter { it.effectiveFrom <= key.date }?.maxByOrNull { it.effectiveFrom }
+        val version = versionAt(task.id, key.date)
         val rule = version?.toDomain() ?: rulesById[task.id]?.toDomain()
         val setting = overrideByKey[key]?.setting() ?: configById[task.id]?.setting() ?: return null
         if (!setting.enabled || setting.minute !in 0..1439) return null
-        val dueAt = reminderTime(key.date, setting, zone).toEpochMilli()
-        if (!eligibleTime(dueAt)) return null
         val calendar = if (rule?.frequency?.usesCalendar == true) {
             calendarDecision?.invoke(key.date) ?: return null
         } else null
@@ -51,10 +57,20 @@ class ReminderSnapshot(
             occurrenceOverride(ex != null, ex?.deleted, ex?.occurrenceMode), ex != null, completed, calendar,
             ex?.titleOverride, ex?.noteOverride, ex?.scheduledMinuteOverride, ex?.timeOverridden, ex?.priorityOverride)
         if (decision.qualification != OccurrenceQualification.MATCH) return null
+        val instant = reminderTime(key.date, setting, zone)
+        val dueAt = instant.toEpochMilli()
+        if (!eligibleTime(dueAt)) return null
+        if (rule?.frequency?.isMonthly == true) {
+            val reminderDate = instant.atZone(zone).toLocalDate()
+            if (versionAt(task.id, today)?.frequency == Frequency.MONTHLY_PAUSED ||
+                versionAt(task.id, reminderDate)?.frequency == Frequency.MONTHLY_PAUSED) return null
+            // A newly edited or resumed series never acquires an already-past reminder.
+            if (dueAt <= maxOf(task.updatedAt, ex?.updatedAt ?: Long.MIN_VALUE)) return null
+        }
         val stamp = decisionHash("alarm-2d", decision.stamp, dueAt, setting.minute, setting.offsetDays)
         return ReminderPlan(key, dueAt, ex?.titleOverride ?: task.title, ex?.noteOverride ?: task.note, stamp)
     }
-    private fun sequence(now: Instant, zone: ZoneId, from: LocalDate? = null,
+    private fun sequence(now: Instant, zone: ZoneId, from: LocalDate? = null, monthlyDueWindow: LongRange? = null,
         eligibleTime: (Long) -> Boolean = { true }): Sequence<ReminderPlan> = sequence {
         val today = now.atZone(zone).toLocalDate()
         val first = from?.coerceAtMost(today)?.coerceAtLeast(today.minusDays(1)) ?: today
@@ -66,6 +82,20 @@ class ReminderSnapshot(
                 val last = today.plusDays(366)
                 while (date <= last) { dates.add(date); date = date.plusDays(1) }
             }
+            val series = configById[task.id]
+            if (monthlyDueWindow != null && !monthlyDueWindow.isEmpty() && series?.enabled == true && series.offsetDays != 0 &&
+                (rulesById[task.id]?.frequency?.isMonthly == true || versionsById[task.id]?.any { it.frequency.isMonthly } == true)) {
+                val shift = series.offsetDays.toLong()
+                val firstCandidate = Instant.ofEpochMilli(monthlyDueWindow.first).atOffset(ZoneOffset.MIN).toLocalDate().minusDays(shift)
+                val lastCandidate = Instant.ofEpochMilli(monthlyDueWindow.last).atOffset(ZoneOffset.MAX).toLocalDate().minusDays(shift)
+                var candidate = maxOf(firstCandidate, task.startDate, LocalDate.of(1, 1, 1))
+                val end = minOf(lastCandidate, LocalDate.of(9999, 12, 31))
+                while (candidate <= end) {
+                    val frequency = versionAt(task.id, candidate)?.frequency ?: rulesById[task.id]?.frequency
+                    if (frequency == Frequency.MONTHLY) dates.add(candidate)
+                    candidate = candidate.plusDays(1)
+                }
+            }
             overrides.filter { it.taskId == task.id }.forEach { dates.add(it.date) }
             for (date in dates) plan(ReminderKey(task.id, date), zone, true, today, eligibleTime)?.let { yield(it) }
         }
@@ -73,12 +103,24 @@ class ReminderSnapshot(
     private val order = compareBy<ReminderPlan> { it.dueAt }.thenBy { it.key.taskId }.thenBy { it.key.date }
     fun candidates(now: Instant, zone: ZoneId, from: LocalDate? = null): List<ReminderPlan> = sequence(now, zone, from).sortedWith(order).toList()
     fun hasDue(now: Instant, zone: ZoneId, from: LocalDate, earliest: Long): Boolean =
-        sequence(now, zone, from) { it in earliest..now.toEpochMilli() }.any()
+        duePlans(now, zone, from, earliest).any()
+
     fun due(now: Instant, zone: ZoneId, from: LocalDate, earliest: Long): List<ReminderPlan> =
-        sequence(now, zone, from) { it in earliest..now.toEpochMilli() }.sortedWith(order).toList()
-    fun next(now: Instant, zone: ZoneId): ReminderPlan? {
+        duePlans(now, zone, from, earliest).sortedWith(order).toList()
+
+    private fun duePlans(now: Instant, zone: ZoneId, from: LocalDate, earliest: Long): Sequence<ReminderPlan> {
+        val nowMillis = now.toEpochMilli()
+        val window = maxOf(earliest, nowMillis - ReminderEngine.LATE_WINDOW)..nowMillis
+        return sequence(now, zone, from, monthlyDueWindow = window) { it in earliest..nowMillis }
+    }
+
+    fun next(now: Instant, zone: ZoneId, through: Long? = null): ReminderPlan? {
+        val nowMillis = now.toEpochMilli()
+        val window = through?.let { nowMillis + 1..it }
         var best: ReminderPlan? = null
-        for (plan in sequence(now, zone) { it > now.toEpochMilli() && it <= (best?.dueAt ?: Long.MAX_VALUE) }) {
+        for (plan in sequence(now, zone, monthlyDueWindow = window) {
+            it > nowMillis && it <= (best?.dueAt ?: through ?: Long.MAX_VALUE)
+        }) {
             if (best == null || order.compare(plan, best) < 0) best = plan
         }
         return best

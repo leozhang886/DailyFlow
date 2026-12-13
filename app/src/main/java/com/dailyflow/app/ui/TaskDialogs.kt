@@ -26,6 +26,8 @@ fun ruleLabel(rule: RecurrenceRule?): String = when (rule?.frequency) {
     Frequency.WORKDAY -> "工作日"
     Frequency.REST_DAY -> "休息日"
     Frequency.HOLIDAY_PERIOD -> "节假日假期"
+    Frequency.MONTHLY -> "每月 ${rule.monthDay} 日"
+    Frequency.MONTHLY_PAUSED -> "每月 ${rule.monthDay} 日（已暂停）"
 } + (rule?.untilDate?.let { " · 至 "+it } ?: "")
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -37,7 +39,8 @@ internal fun RepeatFrequencyPicker(
     enabled: Boolean,
     select: (Frequency?) -> Unit,
 ) {
-    val choices = if (includeSingle) listOf(null) + Frequency.entries else Frequency.entries
+    val publicFrequencies = Frequency.entries.filter { it != Frequency.MONTHLY_PAUSED }
+    val choices = if (includeSingle) listOf(null) + publicFrequencies else publicFrequencies
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         choices.forEach { frequency ->
             val label = when (frequency) {
@@ -47,6 +50,7 @@ internal fun RepeatFrequencyPicker(
                 Frequency.WORKDAY -> "工作日"
                 Frequency.REST_DAY -> "休息日"
                 Frequency.HOLIDAY_PERIOD -> "节假日假期"
+                Frequency.MONTHLY, Frequency.MONTHLY_PAUSED -> "每月"
             }
             FilterChip(selected = selected == frequency, onClick = { select(frequency) },
                 enabled = enabled && (frequency?.usesCalendar != true || calendarEnabled), label = { Text(label) },
@@ -62,6 +66,26 @@ internal fun RepeatFrequencyPicker(
     explanation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
 }
 
+
+@Composable
+internal fun MonthlyDayPicker(day: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = enabled,
+            modifier = Modifier.heightIn(min = 48.dp).testTag("monthlyDay")) {
+            Text("每月 " + day + " 日")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = 360.dp)) {
+            for (option in 1..31) {
+                DropdownMenuItem(text = { Text(option.toString() + " 日") },
+                    onClick = { onSelect(option); expanded = false },
+                    modifier = Modifier.testTag("monthlyDay_" + option))
+            }
+        }
+    }
+    Text("当月没有指定日期时，跳过该月。", style = MaterialTheme.typography.bodySmall)
+}
 
 fun selectableCalendarDate(date:LocalDate,minDate:LocalDate?,maxDate:LocalDate?)=date.year in 1..9999&&(minDate==null||date>=minDate)&&(maxDate==null||date<=maxDate)
 @Composable fun ScrollableDialogText(content:@Composable ColumnScope.()->Unit){

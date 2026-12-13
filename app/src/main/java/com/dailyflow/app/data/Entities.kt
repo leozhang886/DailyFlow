@@ -41,13 +41,18 @@ data class RecurrenceRuleEntity(
     @ColumnInfo(defaultValue = "'SKIP'") val missingDayPolicy: String = "SKIP", val calendarRegion: String? = null,
 ) {
     fun toDomain() = RecurrenceRule(frequency, interval,
-        DayOfWeek.entries.filter { weekdayMask and (1 shl (it.value - 1)) != 0 }.toSet(), untilDate).also {
+        DayOfWeek.entries.filter { weekdayMask and (1 shl (it.value - 1)) != 0 }.toSet(), untilDate, monthDay).also {
         require(!frequency.usesCalendar || calendarRegion == it.calendarRegion) { "日历规则地区无效" }
+        if (frequency.isMonthly) {
+            require(weekdayMask == 0 && monthOfYear == null && missingDayPolicy == "SKIP" && calendarRegion == null) {
+                "月重复规则参数无效"
+            }
+        }
     }
     companion object {
         fun from(taskId: String, rule: RecurrenceRule) = RecurrenceRuleEntity(taskId, rule.frequency,
             rule.interval, rule.weekdays.fold(0) { mask, day -> mask or (1 shl (day.value - 1)) }, rule.untilDate,
-            calendarRegion = rule.calendarRegion)
+            monthDay = rule.monthDay, calendarRegion = rule.calendarRegion)
     }
 }
 

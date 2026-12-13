@@ -103,7 +103,11 @@ internal fun ReminderEditorControls(editor:EditorState, model:DailyViewModel, en
             },modifier=Modifier.testTag("reminderEnabled"))
         }
         if(setting.enabled) {
-            if(series)Text("作用于整个系列：每个有效实例当天提醒。",style=MaterialTheme.typography.bodySmall)
+            if (series && draft.rule?.frequency?.isMonthly == true && setting.offsetDays != 0) {
+                val label = if (setting.offsetDays < 0) "提前 " + -setting.offsetDays + " 天" else "延后 " + setting.offsetDays + " 天"
+                Text("沿用原提醒：" + label, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = model::useSameDayReminder, enabled = enabled) { Text("改为当天提醒") }
+            } else if (series) Text("作用于整个系列：每个有效实例当天提醒。", style = MaterialTheme.typography.bodySmall)
             else OutlinedButton(onClick={dateOpen=true},enabled=enabled,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("reminderDate")) {Text("提醒日期："+draft.date.plusDays(setting.offsetDays.toLong()))}
             OutlinedButton(onClick={timeOpen=true},enabled=enabled,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("reminderTime")){Text("提醒时间："+timeLabel(setting.minute))}
             if(!series && reminderTime(draft.date,setting,env.zone)<=env.now)NoticeCard("提醒时间已过去。修改提醒时请选择未来时间；仅编辑标题备注会保留原配置。",error=true)

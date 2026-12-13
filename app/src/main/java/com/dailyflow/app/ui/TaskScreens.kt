@@ -262,6 +262,12 @@ private fun TaskEditor(editor:EditorState,ui:TaskInteractionState,model:DailyVie
         if(editor.taskId==null){
             RepeatFrequencyPicker(draft.rule?.frequency, includeSingle = true,
                 calendarEnabled = model.calendarRuleEditingEnabled, enabled = !ui.busy, select = model::setNewRepeat)
+            if (draft.rule?.frequency == Frequency.MONTHLY) {
+                MonthlyDayPicker(requireNotNull(draft.rule.monthDay), !ui.busy, model::setMonthlyDay)
+                RecurrenceEngine.nextMonthlyDate(draft.rule, draft.date, LocalDate.of(9999, 12, 31))?.let {
+                    Text("首次按规则发生：" + it, style = MaterialTheme.typography.bodySmall)
+                }
+            }
             if(draft.rule?.frequency==Frequency.WEEKLY)FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
                 DayOfWeek.entries.forEach{d->FilterChip(selected=d in draft.rule.weekdays,onClick={model.toggleWeekday(d)},enabled=!ui.busy,label={Text(weekdayLabel(d))},modifier=Modifier.heightIn(min=48.dp))}
             }

@@ -10,6 +10,17 @@ class UpdatingTaskRepository(private val delegate: TaskRepository, private val c
     override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) {
         delegate.changeRecurrence(taskId,effectiveFrom,rule,expectedRevision,today);notifyChanged()
     }
+    override suspend fun rescheduleRecurrence(taskId: String, previous: RuleChange, effectiveFrom: LocalDate,
+        rule: RecurrenceRule, expectedRevision: Long, today: () -> LocalDate) {
+        delegate.rescheduleRecurrence(taskId, previous, effectiveFrom, rule, expectedRevision, today)
+        notifyChanged()
+    }
+    override suspend fun setMonthlyPaused(taskId: String, paused: Boolean, expectedRevision: Long): Boolean =
+        delegate.setMonthlyPaused(taskId, paused, expectedRevision).also { if (it) notifyChanged() }
+    override suspend fun endMonthlySeries(taskId: String, expectedRevision: Long) {
+        delegate.endMonthlySeries(taskId, expectedRevision)
+        notifyChanged()
+    }
     override suspend fun recoverException(taskId: String,date: LocalDate,restoreDeleted: Boolean) {
         delegate.recoverException(taskId,date,restoreDeleted);notifyChanged()
     }

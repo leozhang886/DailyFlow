@@ -55,14 +55,35 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                     if(!series.loading&&!series.error&&series.items.isEmpty())item{NoticeCard("暂无重复任务，可在新建任务时选择每天或每周。")}
                     items(series.items,key={it.taskId}){s->
                         var expanded by rememberSaveable(s.taskId){mutableStateOf(false)}
-                        val active=s.changes.lastOrNull{it.effectiveFrom<=LocalDate.now()}?.rule?:s.rule
+                        val today = planner.today()
+                        val active = s.changes.lastOrNull { it.effectiveFrom <= today }?.rule ?: s.rule
+                        val pending = s.changes.firstOrNull { it.effectiveFrom > today }
                         Card(Modifier.fillMaxWidth(),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant)){
                             Column(Modifier.padding(18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
                                 Text(s.title,style=MaterialTheme.typography.titleMedium)
                                 Text("当前："+ruleLabel(active),style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                                 s.changes.firstOrNull{it.effectiveFrom>LocalDate.now()}?.let{StatusPill(it.effectiveFrom.toString()+" 起有新安排",true)}
                                 FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                                    FilledTonalButton(onClick={planner.openRule(s)},modifier=Modifier.heightIn(min=48.dp).testTag("rule_"+s.taskId)){Text("编辑规则")}
+                                    if (active.frequency != Frequency.MONTHLY_PAUSED) {
+                                        FilledTonalButton(onClick = { planner.openRule(s) }, enabled = !state.busy,
+                                            modifier = Modifier.heightIn(min = 48.dp).testTag("rule_" + s.taskId)) { Text("编辑规则") }
+                                        if (pending != null) TextButton(onClick = { planner.openRule(s, pending) }, enabled = !state.busy) {
+                                            Text("调整 " + pending.effectiveFrom + " 的预约")
+                                        }
+                                    }
+                                    if (active.frequency.isMonthly && s.startDate <= today &&
+                                        (active.untilDate == null || active.untilDate >= today)) {
+                                        val pause = active.frequency == Frequency.MONTHLY
+                                        TextButton(onClick = { planner.requestMonthlyPause(s, pause) }, enabled = !state.busy,
+                                            modifier = Modifier.testTag("monthlyPause_" + s.taskId)) {
+                                            Text(if (pause) "暂停月系列" else "恢复月系列")
+                                        }
+                                    }
+                                    if (active.frequency.isMonthly) {
+                                        TextButton(onClick = { planner.requestMonthlyEnd(s) }, enabled = !state.busy) {
+                                            Text("终止系列")
+                                        }
+                                    }
                                     OutlinedButton(onClick={planner.openExceptions(s)},modifier=Modifier.heightIn(min=48.dp).testTag("exceptions_"+s.taskId)){Text("单日例外")}
                                 }
                                 if(s.changes.isNotEmpty())TextButton(onClick={expanded=!expanded},modifier=Modifier.heightIn(min=48.dp)){Text(if(expanded)"收起调整记录" else "查看 "+s.changes.size+" 次规则调整")}
@@ -84,7 +105,10 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                             calendarEnabled = planner.calendarRuleEditingEnabled, enabled = !state.busy) {
                             if (it != null) planner.frequency(it)
                         }
-                        if (!settings.frequency.usesCalendar) OutlinedTextField(value=settings.intervalText,onValueChange=planner::interval,label={Text(if(settings.frequency==Frequency.DAILY)"间隔天数（1—365）" else "间隔周数（1—365）")},singleLine=true,enabled=!state.busy,
+                        if (settings.frequency == Frequency.MONTHLY) {
+                            MonthlyDayPicker(requireNotNull(settings.monthDay), !state.busy, planner::monthDay)
+                        }
+                        if (!settings.frequency.usesCalendar && !settings.frequency.isMonthly) OutlinedTextField(value=settings.intervalText,onValueChange=planner::interval,label={Text(if(settings.frequency==Frequency.DAILY)"间隔天数（1—365）" else "间隔周数（1—365）")},singleLine=true,enabled=!state.busy,
                             keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),modifier=Modifier.fillMaxWidth().focusRequester(intervalFocus).bringIntoViewRequester(intervalBring).testTag("ruleInterval"),
                             supportingText={Text("例如 2 表示每隔 "+if(settings.frequency==Frequency.DAILY)"2 天" else "2 周")})
                         if(settings.frequency==Frequency.WEEKLY){SectionTitle("选择周几","至少选择一天")
@@ -93,7 +117,7 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
                         SectionTitle("何时结束","不设置时会持续重复")
                         OutlinedButton(onClick={untilPicker=true},enabled=!state.busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp).testTag("ruleUntil")){Text("结束日期："+(settings.untilDate?.toString()?:"不设结束"))}
                         if(settings.untilDate!=null)TextButton(onClick={planner.until(null)},enabled=!state.busy,modifier=Modifier.heightIn(min=48.dp)){Text("清除结束日期")}
-                        if (!settings.frequency.usesCalendar) Text("新的间隔以生效日所在日/周为起点，保存前会再次确认。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!settings.frequency.usesCalendar && !settings.frequency.isMonthly) Text("新的间隔以生效日所在日/周为起点，保存前会再次确认。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 PlanningPage.EXCEPTIONS->{val exceptions by planner.exceptions.collectAsStateWithLifecycle()
@@ -135,8 +159,27 @@ fun PlanningScreen(planner:PlanningViewModel,openTask:(TaskOccurrence)->Unit){
     state.form?.let{form->
         if(effectivePicker)CalendarDialog(form.settings.effectiveFrom,{effectivePicker=false},minDate=maxOf(LocalDate.now(),form.series.startDate)){planner.effectiveDate(it);effectivePicker=false}
         if(untilPicker)CalendarDialog(form.settings.untilDate?:form.settings.effectiveFrom,{untilPicker=false},minDate=form.settings.effectiveFrom){planner.until(it);untilPicker=false}
-        if(state.confirmRule)AlertDialog(onDismissRequest=planner::dismissConfirm,title={Text("确认更改未来规则？")},text={ScrollableDialogText{Text(form.series.title,style=MaterialTheme.typography.titleMedium);Text(form.settings.effectiveFrom.toString()+" 起："+ruleLabel(form.settings.validatedRule()));Text("替换该日及以后的规则版本；生效日前不改。已有完成和例外保留。")}},
+        if(state.confirmRule)AlertDialog(onDismissRequest=planner::dismissConfirm,title={Text("确认更改未来规则？")},text={ScrollableDialogText{Text(form.series.title,style=MaterialTheme.typography.titleMedium);Text(form.settings.effectiveFrom.toString()+" 起："+ruleLabel(form.settings.validatedRule()));Text("替换该日及以后的规则版本。已有完成和例外保留。")
+            form.appointment?.let { Text("替换原定 " + it.effectiveFrom + " 生效的预约。") }
+            val affected = form.series.changes.filter { it.effectiveFrom >= form.settings.effectiveFrom }
+            if (affected.isNotEmpty()) Text("受影响日期：" + affected.joinToString("、") { it.effectiveFrom.toString() })
+            if (form.settings.frequency == Frequency.MONTHLY) Text("已有提前提醒可能在任务生效日期前发出。")}},
             confirmButton={TextButton(onClick=planner::saveRule,enabled=!state.busy,modifier=Modifier.testTag("saveRule")){Text(if(state.busy)"保存中…" else "确认保存")}},dismissButton={TextButton(onClick=planner::dismissConfirm,enabled=!state.busy){Text("取消")}})
+    }
+    state.pauseRequest?.let { request ->
+        AlertDialog(onDismissRequest = planner::dismissConfirm,
+            title = { Text(if (request.pause) "暂停该月系列？" else "恢复该月系列？") },
+            text = { Text(if (request.pause) "今天起，未完成安排和单日强制安排暂不生效。已有记录保留。"
+                else "今天起，按原日期继续。暂停期间的任务和提醒不补发。") },
+            confirmButton = { TextButton(onClick = planner::applyMonthlyPause, enabled = !state.busy,
+                modifier = Modifier.testTag("confirmMonthlyPause")) { Text("确认") } },
+            dismissButton = { TextButton(onClick = planner::dismissConfirm, enabled = !state.busy) { Text("取消") } })
+    }
+    state.endMonthlyRequest?.let {
+        AlertDialog(onDismissRequest = planner::dismissConfirm, title = { Text("终止该月系列？") },
+            text = { Text("今天起结束其余安排，保留已有完成记录。该操作不能通过恢复暂停撤回。") },
+            confirmButton = { TextButton(onClick = planner::endMonthlySeries, enabled = !state.busy) { Text("确认终止") } },
+            dismissButton = { TextButton(onClick = planner::dismissConfirm, enabled = !state.busy) { Text("取消") } })
     }
     if(historyPicker)CalendarDialog(month.atDay(1),{historyPicker=false},maxDate=LocalDate.now().minusDays(1)){planner.selectHistoryMonth(YearMonth.from(it));historyPicker=false}
     state.confirmRecovery?.let{e->AlertDialog(onDismissRequest=planner::dismissConfirm,title={Text(if(e.deleted)"恢复这一天？" else "清除单日修改？")},text={ScrollableDialogText{Text(e.date.toString());Text(if(e.deleted)"恢复任务为未完成；原单次删除已移除的完成记录无法恢复。" else "恢复当前该日规则内容。若规则不含这天且没有完成记录，清单中将不再显示；已有完成状态保留。")}},confirmButton={TextButton(onClick=planner::recover,enabled=!state.busy,modifier=Modifier.testTag("confirmRecovery")){Text("确认恢复")}},dismissButton={TextButton(onClick=planner::dismissConfirm,enabled=!state.busy){Text("取消")}})}

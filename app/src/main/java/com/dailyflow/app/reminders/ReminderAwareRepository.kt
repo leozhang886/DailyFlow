@@ -23,6 +23,14 @@ class ReminderAwareRepository(private val delegate: TaskRepository, private val 
         delegate.completeFromDecision(taskId, date, expectedCompleted, expectedRevision, target, stamp, today)
     }
     override suspend fun changeRecurrence(taskId: String,effectiveFrom: LocalDate,rule: RecurrenceRule,expectedRevision: Long,today: () -> LocalDate) = engine.mutate { delegate.changeRecurrence(taskId,effectiveFrom,rule,expectedRevision,today) }
+    override suspend fun rescheduleRecurrence(taskId: String, previous: RuleChange, effectiveFrom: LocalDate,
+        rule: RecurrenceRule, expectedRevision: Long, today: () -> LocalDate) = engine.mutate {
+        delegate.rescheduleRecurrence(taskId, previous, effectiveFrom, rule, expectedRevision, today)
+    }
+    override suspend fun setMonthlyPaused(taskId: String, paused: Boolean, expectedRevision: Long) =
+        engine.mutate { delegate.setMonthlyPaused(taskId, paused, expectedRevision) }
+    override suspend fun endMonthlySeries(taskId: String, expectedRevision: Long) =
+        engine.mutate { delegate.endMonthlySeries(taskId, expectedRevision) }
     override suspend fun recoverException(taskId: String,date: LocalDate,restoreDeleted: Boolean) = engine.mutate { delegate.recoverException(taskId,date,restoreDeleted) }
     override suspend fun moveTask(taskId: String,neighbourId: String,expectedOrder: Long,expectedNeighbourOrder: Long) = engine.mutate { delegate.moveTask(taskId,neighbourId,expectedOrder,expectedNeighbourOrder) }
 }
